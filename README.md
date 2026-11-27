@@ -1,203 +1,70 @@
-# LinguaChat 🌐💬
-deploy link : https://linguachat-08g0.onrender.com
+# LinguaChat
 
-LinguaChat is a real-time 1-to-1 chat application designed to make communication easier between people who speak different languages.
+**A one-to-one chat app that translates incoming messages into the recipient’s preferred language.**
 
-Users can chat in real time, share media, and get messages translated using Gemini. The application uses Supabase for authentication, database, realtime communication, and storage.
+Sign in with Google, choose a language, and find your chat partner by username or email. You can share photos, video and audio, and switch translated text back to the original wording.
 
-## 🚀 Features
+[Live demo](https://linguachat-08g0.onrender.com) · [Message flow](#message-flow) · [Set up a local copy](#run-locally) · [Deployment guide](linguachat/README.md)
 
-* 🔐 User authentication
-* 🔑 Google OAuth login
-* 💬 Real-time 1-to-1 messaging
-* 🌐 Multilingual message translation
-* 🤖 AI-powered translation using Gemini API
-* 📝 Display original and translated messages
-* 🖼️ Image and file sharing
-* ⚡ Real-time message updates
-* 🔒 Row Level Security (RLS)
-* ☁️ Cloud-based database and storage
-* 📱 Simple and responsive chat interface
+| Sender writes | Recipient with Spanish selected sees |
+| --- | --- |
+| “Are you free tomorrow?” | “¿Estás libre mañana?” |
 
-## 🛠️ Tech Stack
+*Illustrative message pair.*
 
-| Technology        | Purpose                |
-| ----------------- | ---------------------- |
-| HTML              | Application structure  |
-| CSS               | UI styling             |
-| JavaScript        | Frontend logic         |
-| Supabase          | Backend services       |
-| PostgreSQL        | Database               |
-| Supabase Realtime | Real-time messaging    |
-| Supabase Storage  | Media/file storage     |
-| Supabase Auth     | Authentication         |
-| Google OAuth      | Social authentication  |
-| Gemini API        | AI-powered translation |
-| Render            | Deployment             |
+## Message flow
 
-## 🏗️ How It Works
-
-The basic message flow is:
-
-```text
-User
-  │
-  ▼
-LinguaChat Frontend
-  │
-  ├── Authentication ──────► Supabase Auth
-  │
-  ├── Send Message ────────► Supabase
-  │                              │
-  │                              ▼
-  │                         PostgreSQL
-  │
-  ├── Media Upload ────────► Supabase Storage
-  │
-  └── Translation ──────────► Gemini API
-                                  │
-                                  ▼
-                            Translated Text
+```mermaid
+sequenceDiagram
+    participant S as Sender
+    participant Edge as Supabase Edge Function
+    participant AI as Gemini
+    participant DB as Supabase Postgres
+    participant R as Recipient
+    S->>S: Compare preferred languages
+    opt Text or caption in a different language
+        S->>Edge: Request translation
+        Edge->>AI: Translate text
+        AI-->>Edge: Return translation
+        Edge-->>S: Return translated text
+    end
+    S->>DB: Save original and translated text
+    DB-->>R: Notify via Supabase Realtime
+    R->>DB: Fetch updated messages
+    DB-->>R: Return original and translated text
 ```
 
-When a user sends a message, the application stores the message and uses the translation service to generate the translated version. Supabase Realtime allows the chat interface to receive new messages without manually refreshing the page.
+Same-language sends skip the translation call. When sharing a file, the browser uploads it to Supabase Storage and saves its URL in the message. The translation step processes the caption text.
 
-## 🔐 Security
+| Component | Role |
+| --- | --- |
+| [Static frontend](linguachat/) | HTML, CSS and JavaScript for sign-in, profile setup and chat |
+| [Supabase schema](linguachat/supabase/schema.sql) | Conversation membership, message rows, Realtime publication and storage policies |
+| [Translation function](linguachat/supabase/functions/translate/index.ts) | Calls Gemini from the Edge Function using a backend secret |
+| Supabase Auth | Google OAuth and authenticated browser sessions |
 
-LinguaChat uses Supabase Row Level Security (RLS) to control access to database records.
+## Run locally
 
-Sensitive API credentials should **not** be exposed in frontend JavaScript.
-
-For example:
-
-```env
-GEMINI_API_KEY=your_api_key
-```
-
-Secrets used by backend/Edge Function logic should be stored securely using Supabase secrets rather than committed to GitHub.
-
-> Never commit API keys, passwords, service-role keys, or other credentials to the repository.
-
-## ⚙️ Getting Started
-
-### 1. Clone the repository
+Clone the repository and enter the app directory.
 
 ```bash
-git clone https://github.com/dhruvkp07/linguachat.git
-cd linguachat
+git clone https://github.com/Dhruvkp07/linguachat.git
+cd linguachat/linguachat
 ```
 
-### 2. Configure Supabase
-
-Create a Supabase project and configure:
-
-* Authentication
-* Google OAuth
-* PostgreSQL database
-* Realtime
-* Storage
-* Required Row Level Security policies
-
-### 3. Configure Gemini
-
-Create a Gemini API key and store it securely in the appropriate Supabase environment/secrets configuration.
-
-Do not put the API key directly inside frontend JavaScript.
-
-### 4. Configure the frontend
-
-Update the Supabase configuration used by the application with your own project credentials.
-
-### 5. Run the application
-
-Since the frontend is built with HTML, CSS, and JavaScript, it can be served using any local static server.
-
-For example:
+1. Create a Supabase project and apply [the database schema](linguachat/supabase/schema.sql) in its SQL Editor.
+2. Configure Google OAuth in Supabase Auth. Add `http://localhost:5500` to the app’s allowed origins and redirects where applicable.
+3. Follow the [deployment guide](linguachat/README.md#5-deploy-the-edge-function) to set `GEMINI_API_KEY` in Supabase secrets and deploy the `translate` function.
+4. Set the project URL and browser publishable key in [`app.js`](linguachat/app.js), then start the static server from the app directory.
 
 ```bash
-python -m http.server 8000
+python -m http.server 5500
 ```
 
-Then open:
+Open [localhost:5500](http://localhost:5500). To try translations, use two Google accounts with different preferred languages.
 
-```text
-http://localhost:8000
-```
+## Privacy and access
 
-## 📂 Project Structure
+Supabase Row Level Security controls conversation and message access. Shared media lives in a public bucket and can be opened by anyone with its URL. Translation sends message or caption text to Gemini. The Gemini key belongs in the Edge Function secrets.
 
-```text
-linguachat/
-│
-├── index.html
-├── style.css
-├── script.js
-├── assets/
-│   └── ...
-│
-├── README.md
-└── .gitignore
-```
-
-The exact structure may vary depending on the current version of the project.
-
-## 🌍 Deployment
-
-LinguaChat can be deployed as a static frontend using **Render**, while Supabase provides the backend infrastructure.
-
-The application uses:
-
-```text
-Frontend
-   │
-   ▼
-Render
-   │
-   ▼
-Supabase
- ┌───────────────┐
- │ Authentication│
- │ PostgreSQL    │
- │ Realtime      │
- │ Storage       │
- └───────────────┘
-        │
-        ▼
-   Gemini API
-```
-
-## 🔮 Future Improvements
-
-Possible improvements include:
-
-* Group conversations
-* Voice messages
-* Voice translation
-* More advanced language detection
-* Message editing and deletion
-* Typing indicators
-* Online/offline presence
-* Read receipts
-* Improved mobile UI
-* Conversation search
-* Translation history
-
-## 📸 Screenshots
-
-Add screenshots of the application here.
-
-```text
-screenshots/
-├── login.png
-├── chat.png
-├── translation.png
-└── profile.png
-```
-
-## 📄 License
-
-This project is available for educational and personal use.
-
----
-
-**Built with HTML, CSS, JavaScript, Supabase and Gemini.**
+[Setup and troubleshooting](linguachat/README.md) · [License](linguachat/LICENSE)
