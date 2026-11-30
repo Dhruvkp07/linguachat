@@ -39,6 +39,9 @@ const EMOJIS = [
 const PAGE_SIZE = 60;
 const MAX_TEXT = 3000;
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+const mobileLayout = matchMedia("(max-width: 720px)");
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const easeOut = "cubic-bezier(0.2, 0.75, 0.25, 1)";
 
 const state = {
   client: null,
@@ -377,7 +380,7 @@ async function startChat(event) {
     input.value = "";
     status("friend-result");
     openThread({ id, friend });
-    if (matchMedia("(max-width: 720px)").matches) $("chat-title").focus();
+    if (mobileLayout.matches) $("chat-title").focus();
     void loadInbox();
   } catch (error) {
     if (state.account === account) status("friend-result", errorMessage(error), true);
@@ -435,8 +438,22 @@ function renderInbox() {
   }
 }
 
+function animatePanel(panel, offset, duration) {
+  for (const animation of panel.getAnimations()) animation.cancel();
+  if (reducedMotion.matches) return;
+  panel.animate([
+    { opacity: 0.55, transform: offset },
+    { opacity: 1, transform: "none" },
+  ], { duration, easing: easeOut });
+}
+
 function showInbox(focus = true) {
+  const wasOpen = $("chat-view").classList.contains("thread-open");
+  setEmojiPicker(false);
   $("chat-view").classList.remove("thread-open");
+  if (focus && wasOpen && mobileLayout.matches) {
+    animatePanel($("chat-view").querySelector(".sidebar"), "translateX(-24px)", 220);
+  }
   if (focus) ($("conversation-list").querySelector('[aria-current="true"]') || $("friend-handle")).focus();
 }
 
@@ -452,8 +469,10 @@ function renderChatHeader() {
 }
 
 function openThread(chat) {
+  const wasOpen = $("chat-view").classList.contains("thread-open");
+  $("chat-view").classList.add("thread-open");
   if (state.thread?.id === chat.id) {
-    $("chat-view").classList.add("thread-open");
+    if (!wasOpen && mobileLayout.matches) animatePanel($("active-chat"), "translateX(28px)", 240);
     markRead();
     return;
   }
@@ -464,9 +483,9 @@ function openThread(chat) {
     revisions: new Map(), revision: 0, readInFlight: false, refreshTimer: null,
   };
   state.thread = thread;
-  $("chat-view").classList.add("thread-open");
   hide("empty-chat");
   hide("active-chat", false);
+  animatePanel($("active-chat"), mobileLayout.matches ? "translateX(28px)" : "translateY(5px)", mobileLayout.matches ? 240 : 170);
   $("message-rows").replaceChildren();
   hide("older-messages");
   hide("latest-message");
@@ -582,7 +601,7 @@ function subscribe(account) {
       const thread = state.thread;
       if (thread?.id === message.conversation_id) {
         updateMessage(thread, message);
-        renderMessages();
+        renderMessages({ animateArrival: true });
         markRead();
       }
       scheduleInbox();
@@ -635,9 +654,9 @@ function nearBottom() {
   return list.scrollHeight - list.scrollTop - list.clientHeight < 80;
 }
 
-function scrollToLatest() {
+function scrollToLatest(smooth = false) {
   const list = $("message-list");
-  list.scrollTop = list.scrollHeight;
+  list.scrollTo({ top: list.scrollHeight, behavior: smooth && !reducedMotion.matches ? "smooth" : "instant" });
   hide("latest-message");
   markRead();
 }
@@ -686,7 +705,7 @@ function mediaMarkup(message) {
   return `<a href="${url}" target="_blank" rel="noopener noreferrer" class="photo-link" aria-label="Open shared photo"><img class="bubble-media" src="${url}" alt="Shared photo" loading="lazy" decoding="async"></a>`;
 }
 
-function renderMessages({ follow = false, prepend = false } = {}) {
+function renderMessages({ follow = false, prepend = false, animateArrival = false } = {}) {
   const thread = state.thread;
   if (!thread) return;
   const list = $("message-list");
@@ -705,10 +724,18 @@ function renderMessages({ follow = false, prepend = false } = {}) {
   for (const [index, message] of messages.entries()) {
     const previous = messages[index - 1];
     const row = existing.get(message.id) || document.createElement("article");
-    if (!row.isConnected && !next) appended = true;
+    const arriving = !row.isConnected;
+    if (arriving && !next) appended = true;
     existing.delete(message.id);
     updateMessageRow(row, message, previous, thread);
     if (row !== next) rows.insertBefore(row, next);
+    if (arriving && animateArrival && (follow || atBottom) && !reducedMotion.matches) {
+      // Animate the stable row so delivery receipts never replay the entry.
+      row.animate([
+        { opacity: 0.45, transform: `translate(${owns(message) ? 8 : -8}px, 8px)` },
+        { opacity: 1, transform: "none" },
+      ], { duration: 210, easing: easeOut });
+    }
     next = row.nextElementSibling;
   }
   for (const row of existing.values()) row.remove();
@@ -784,7 +811,7 @@ function messageAction(event) {
     case "delete": void deleteMessages([message.id]); break;
     case "jump": {
       const target = [...$("message-rows").children].find(row => row.dataset.msgId === action.dataset.target);
-      target?.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+      target?.scrollIntoView({ block: "center", behavior: reducedMotion.matches ? "auto" : "smooth" });
       target?.classList.add("highlight");
       if (target) setTimeout(() => target.classList.remove("highlight"), 1400);
       break;
@@ -885,8 +912,7 @@ function updateComposerButtons() {
 function renderComposer() {
   $("message-input").value = currentDraft().text;
   clearCorrection();
-  hide("emoji-picker");
-  $("emoji-btn").setAttribute("aria-expanded", "false");
+  setEmojiPicker(false);
   status("send-status", state.outbox.get(state.thread.id)?.notice || "", Boolean(state.outbox.get(state.thread.id)?.failed));
   renderReply();
   renderAttachments();
@@ -992,7 +1018,7 @@ function queueSend(event) {
   state.outbox.set(thread.id, job);
   state.drafts.delete(thread.id);
   renderComposer();
-  renderMessages({ follow: true });
+  renderMessages({ follow: true, animateArrival: true });
   void sendJob(job);
 }
 
@@ -1139,7 +1165,7 @@ async function saveSettings(event) {
 }
 
 function setEmojiPicker(open) {
-  hide("emoji-picker", !open);
+  $("emoji-picker").inert = !open;
   $("emoji-btn").setAttribute("aria-expanded", String(open));
 }
 
@@ -1172,13 +1198,13 @@ function wireEvents() {
   on("conversation-list", "click", event => {
     const chat = state.inbox.find(item => item.id === event.target.closest("[data-chat-id]")?.dataset.chatId);
     if (chat) openThread(chat);
-    if (chat && matchMedia("(max-width: 720px)").matches) $("chat-title").focus();
+    if (chat && mobileLayout.matches) $("chat-title").focus();
   });
   on("back-to-inbox", "click", () => showInbox());
   on("refresh-inbox", "click", refreshChat);
   on("refresh-chat", "click", refreshChat);
   on("older-messages", "click", loadOlder);
-  on("latest-message", "click", scrollToLatest);
+  on("latest-message", "click", () => scrollToLatest(true));
   on("message-list", "scroll", () => {
     if (!nearBottom()) return;
     hide("latest-message");
@@ -1219,7 +1245,7 @@ function wireEvents() {
     $("message-input").focus();
   });
   on("dismiss-correction", "click", clearCorrection);
-  on("emoji-btn", "click", () => setEmojiPicker($("emoji-picker").classList.contains("hidden")));
+  on("emoji-btn", "click", () => setEmojiPicker($("emoji-picker").inert));
   on("emoji-picker", "click", insertEmoji);
   document.addEventListener("click", event => {
     if (!event.target.closest(".emoji-wrapper")) setEmojiPicker(false);
@@ -1227,7 +1253,7 @@ function wireEvents() {
   });
   document.addEventListener("keydown", event => {
     if (event.key !== "Escape") return;
-    if (!$("emoji-picker").classList.contains("hidden")) $("emoji-btn").focus();
+    if (!$("emoji-picker").inert) $("emoji-btn").focus();
     setEmojiPicker(false);
     hideContextMenu();
   });
