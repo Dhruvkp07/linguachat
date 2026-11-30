@@ -1,203 +1,180 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="One-to-one messaging with automatic translation.">
+  <meta name="color-scheme" content="light dark">
   <title>LinguaChat</title>
-  <meta name="description" content="Chat across languages with automatic translation." />
-  <link rel="icon" href="data:," />
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.2"></script>
+  <script defer src="./app.js"></script>
 </head>
 <body>
-  <div id="app">
- 
-    <section id="auth-view" class="center-view">
-      <div class="auth-card">
-        <div class="brand-mark">LC</div>
-        <h1>LinguaChat</h1>
-        <p class="muted">Talk naturally. Let the app handle the language barrier.</p>
-        <button id="google-sign-in" class="primary-btn full-width">Continue with Google</button>
-        <p id="auth-error" class="error hidden"></p>
-      </div>
+  <main id="auth-view" class="center-view">
+    <section class="account-card" aria-labelledby="auth-title">
+      <div class="brand-icon" aria-hidden="true"></div>
+      <h1 id="auth-title">LinguaChat</h1>
+      <p>Message in your language. Your chat partner can read it in theirs.</p>
+      <button id="google-sign-in" class="primary-button full-width" disabled>Continue with Google</button>
+      <p id="auth-error" class="form-status hidden" role="alert"></p>
     </section>
+  </main>
 
-    <section id="setup-view" class="center-view hidden">
-      <div class="setup-card">
-        <div class="brand-mark">LC</div>
-        <h1>Set up your profile</h1>
-        <p class="muted">Pick a unique username, set your profile photo, and choose the language you want messages translated into.</p>
-
-        <label>Profile photo</label>
-        <div class="profile-photo-section">
-          <div class="profile-photo-preview" id="setup-photo-preview">?</div>
-          <button type="button" class="upload-photo-btn" id="setup-upload-photo-btn">Upload photo</button>
-          <input type="file" id="setup-photo-input" accept="image/*" class="hidden" />
-        </div>
-
-        <label for="username-input">Username</label>
-        <input id="username-input" type="text" maxlength="20" placeholder="e.g. dhruv_23" autocomplete="off" />
-        <p id="username-status" class="tiny muted"></p>
-
-        <label for="language-select">Preferred language</label>
-        <select id="language-select"></select>
-
-        <button id="save-profile" class="primary-btn full-width">Save and open chat</button>
-        <button id="setup-sign-out" class="text-btn">Sign out</button>
-        <p id="setup-error" class="error hidden"></p>
+  <main id="setup-view" class="center-view hidden">
+    <form id="setup-form" class="account-card" aria-labelledby="setup-title">
+      <div class="brand-icon" aria-hidden="true"></div>
+      <h1 id="setup-title">Set up your profile</h1>
+      <p>Choose a username and the language you want to read messages in.</p>
+      <div class="profile-photo">
+        <div class="avatar profile-avatar" id="setup-photo-preview" aria-hidden="true"></div>
+        <button type="button" class="secondary-button" id="setup-upload-photo-btn">Add photo</button>
+        <input type="file" id="setup-photo-input" accept="image/*" hidden>
       </div>
-    </section>
+      <label for="username-input">Username</label>
+      <input id="username-input" maxlength="20" placeholder="your_username" autocapitalize="none" spellcheck="false" autocomplete="username" required aria-describedby="username-status">
+      <p id="username-status" class="form-status" role="status"></p>
+      <label for="language-select">Preferred language</label>
+      <select id="language-select"></select>
+      <button id="save-profile" class="primary-button full-width">Open inbox</button>
+      <button type="button" id="setup-sign-out" class="text-button">Sign out</button>
+      <p id="setup-error" class="form-status hidden" role="alert"></p>
+    </form>
+  </main>
 
-    <section id="chat-view" class="chat-app hidden">
-      <aside class="sidebar">
-        <div class="sidebar-head">
-          <div class="sidebar-head-left">
-            <div class="brand-row">
-              <div class="brand-mark small">LC</div>
-              <div>
-                <strong>LinguaChat</strong>
-                <div id="my-language-label" class="tiny muted"></div>
-              </div>
-            </div>
+  <div id="chat-view" class="chat-app hidden">
+    <aside class="sidebar" aria-label="Inbox">
+      <header class="sidebar-head">
+        <div class="brand-icon" aria-hidden="true"></div>
+        <div class="brand">
+          <strong>LinguaChat</strong>
+          <div id="my-language-label"></div>
+        </div>
+        <button type="button" id="settings-btn" class="icon-button" aria-label="Settings" title="Settings">⚙︎</button>
+        <button type="button" id="sign-out" class="icon-button" aria-label="Sign out" title="Sign out">⇥</button>
+      </header>
+      <form id="start-chat-form">
+        <label for="friend-handle">Start a chat</label>
+        <div class="search-row">
+          <input id="friend-handle" placeholder="@username or email" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+          <button id="start-chat" class="primary-button">Chat</button>
+        </div>
+        <p id="friend-result" class="form-status" role="status"></p>
+      </form>
+      <div class="inbox-heading">
+        <h1>Inbox</h1>
+        <button type="button" id="refresh-inbox" class="icon-button" aria-label="Refresh inbox" title="Refresh inbox">↻</button>
+      </div>
+      <p id="inbox-state" class="inbox-state" role="status"></p>
+      <nav id="conversation-list" class="conversation-list" aria-label="Conversations"></nav>
+      <footer class="sidebar-footer">
+        <span class="connection-state" id="connection-state" role="status"></span>
+      </footer>
+    </aside>
+
+    <main class="main-panel">
+      <section id="empty-chat" class="empty-chat">
+        <div class="brand-icon" aria-hidden="true"></div>
+        <h2>Your conversations</h2>
+        <p>Open a chat from your inbox or find someone by username or email.</p>
+      </section>
+
+      <section id="active-chat" class="active-chat hidden" aria-labelledby="chat-title">
+        <header class="chat-head">
+          <button type="button" id="back-to-inbox" class="icon-button" aria-label="Back to inbox" title="Back to inbox">‹</button>
+          <div class="avatar" id="chat-head-avatar" aria-hidden="true"></div>
+          <div class="chat-person">
+            <h2 id="chat-title" tabindex="-1"></h2>
+            <div id="chat-subtitle"></div>
           </div>
-          <div class="sidebar-head-actions">
-            <button id="settings-btn" class="icon-btn" title="Settings">⚙</button>
-            <button id="sign-out" class="icon-btn" title="Sign out">↪</button>
-          </div>
+          <button type="button" id="select-mode-btn" class="icon-button" aria-label="Select own messages" aria-pressed="false" title="Select own messages">✓</button>
+          <button type="button" id="refresh-chat" class="icon-button" aria-label="Refresh chat" title="Refresh chat">↻</button>
+        </header>
+
+        <p id="connection-notice" class="connection-notice hidden" role="status">Live updates paused. Reconnecting…</p>
+        <div id="select-toolbar" class="select-toolbar hidden">
+          <span id="select-count" role="status">0 selected</span>
+          <button type="button" id="cancel-select" class="text-button">Cancel</button>
+          <button type="button" id="delete-selected" class="secondary-button danger">Delete</button>
         </div>
 
-        <div class="new-chat-box">
-          <label for="friend-handle">Start a chat</label>
-          <div class="search-row">
-            <input id="friend-handle" type="text" placeholder="@username or email" autocomplete="off" />
-            <button id="start-chat" class="primary-btn compact">Chat</button>
+        <div class="history">
+          <div id="message-list" class="message-list" tabindex="0" aria-label="Message history">
+            <button type="button" id="older-messages" class="secondary-button hidden">Load earlier messages</button>
+            <p class="history-state" id="history-state" role="status"></p>
+            <div id="message-rows" class="message-rows"></div>
           </div>
-          <p id="friend-result" class="tiny muted"></p>
+          <button type="button" id="latest-message" class="secondary-button latest-message hidden">Latest messages ↓</button>
         </div>
 
-        <div class="section-title">Conversations</div>
-        <div id="conversation-list" class="conversation-list"></div>
-      </aside>
-
-      <main class="main-panel">
-        <div id="empty-chat" class="empty-chat">
-          <div class="empty-icon">文</div>
-          <h2>Your multilingual inbox</h2>
-          <p class="muted">Start a conversation from the left. Messages, photos, videos, and audio are translated into the recipient's chosen language.</p>
-        </div>
-
-        <div id="active-chat" class="active-chat hidden">
-          <header class="chat-head">
-            <div class="chat-head-left">
-              <div class="chat-head-avatar" id="chat-head-avatar"></div>
-              <div>
-                <h2 id="chat-title">Conversation</h2>
-                <div id="chat-subtitle" class="tiny muted"></div>
-              </div>
-            </div>
-            <div style="display:flex;gap:4px;align-items:center">
-              <button id="select-mode-btn" class="icon-btn" title="Select messages">☑</button>
-              <button id="refresh-chat" class="icon-btn" title="Refresh">↻</button>
-            </div>
-          </header>
-
-      
-          <div id="select-toolbar" class="select-toolbar hidden">
-            <span id="select-count">0 selected</span>
-            <div style="display:flex;gap:6px">
-              <button class="cancel-select-btn" id="cancel-select">Cancel</button>
-              <button class="delete-selected-btn" id="delete-selected">Delete</button>
-            </div>
+        <form class="compose-panel" id="composer">
+          <div id="reply-preview-bar" class="reply-preview hidden">
+            <strong>Replying to</strong>
+            <span id="reply-preview-text" dir="auto"></span>
+            <button type="button" class="icon-button" id="reply-preview-close" aria-label="Cancel reply">×</button>
           </div>
-
-          <div id="message-list" class="message-list"></div>
-
-          <!-- Reply preview -->
-          <div id="reply-preview-bar" class="reply-preview-bar hidden">
-            <span>↩ Replying to:</span>
-            <span class="reply-preview-text" id="reply-preview-text"></span>
-            <button class="reply-preview-close" id="reply-preview-close">✕</button>
-          </div>
-
-          <!-- Correction suggestion -->
           <div id="correction-bar" class="correction-bar hidden">
-            <span>✨</span>
-            <span class="correction-text" id="correction-text"></span>
-            <button class="accept-correction" id="accept-correction">Accept</button>
-            <button class="dismiss-correction" id="dismiss-correction">Dismiss</button>
+            <div><strong>Writing suggestion</strong><div id="correction-text" dir="auto"></div></div>
+            <button type="button" class="secondary-button" id="accept-correction">Use</button>
+            <button type="button" class="text-button" id="dismiss-correction">Dismiss</button>
           </div>
-
+          <div id="attachment-list" class="attachment-list hidden" aria-label="Queued attachments"></div>
           <div class="composer">
-            <input type="file" id="media-input" accept="image/*,video/*,audio/*" multiple class="hidden" />
-
+            <input type="file" id="media-input" accept="image/*,video/*,audio/*" multiple hidden>
             <div class="emoji-wrapper">
-              <button id="emoji-btn" type="button" class="icon-btn emoji-btn" title="Emoji">😀</button>
-              <div id="emoji-picker" class="emoji-picker hidden"></div>
+              <button id="emoji-btn" type="button" class="icon-button" aria-label="Insert emoji" aria-expanded="false" aria-controls="emoji-picker" title="Insert emoji">☺</button>
+              <div id="emoji-picker" class="emoji-picker hidden" aria-label="Emoji"></div>
             </div>
-
-            <button id="attach-btn" type="button" class="icon-btn attach-btn" title="Send photos, videos, or audio">📎</button>
-
-            <textarea id="message-input" rows="1" maxlength="3000" placeholder="Write a message..."></textarea>
-
-            <button id="send-message" class="primary-btn send-btn">Send</button>
+            <button id="attach-btn" type="button" class="icon-button" aria-label="Attach photos, video, or audio" title="Attach files">＋</button>
+            <textarea id="message-input" rows="1" maxlength="3000" placeholder="Write a message…" aria-label="Message" dir="auto"></textarea>
+            <button id="send-message" class="primary-button" disabled>Send</button>
           </div>
-          <div id="send-status" class="tiny muted composer-status"></div>
-        </div>
-      </main>
-    </section>
-
-    <!-- ── Settings Modal ──────────────────────────────────────────────── -->
-    <div id="settings-modal" class="modal-overlay hidden">
-      <div class="modal-card">
-        <div class="modal-header">
-          <h2>Settings</h2>
-          <button class="modal-close" id="settings-close">✕</button>
-        </div>
-        <p class="modal-subtitle">Customize your profile, language, and appearance.</p>
-
-        <label>Profile photo</label>
-        <div class="profile-photo-section">
-          <div class="profile-photo-preview" id="settings-photo-preview">?</div>
-          <button type="button" class="upload-photo-btn" id="settings-upload-photo-btn">Change photo</button>
-          <input type="file" id="settings-photo-input" accept="image/*" class="hidden" />
-        </div>
-
-        <label for="settings-name">Display name</label>
-        <input id="settings-name" type="text" maxlength="50" placeholder="Your name" />
-
-        <label for="settings-username">Username</label>
-        <input id="settings-username" type="text" maxlength="20" placeholder="your_username" />
-
-        <hr />
-
-        <label for="settings-language">Preferred language</label>
-        <select id="settings-language"></select>
-
-        <hr />
-
-        <div class="theme-toggle-row">
-          <span class="theme-toggle-label">Dark mode</span>
-          <button class="toggle-switch" id="theme-toggle" type="button"></button>
-        </div>
-
-        <hr />
-
-        <button id="settings-save" class="primary-btn full-width">Save changes</button>
-        <p id="settings-error" class="error hidden"></p>
-        <p id="settings-success" class="success-text tiny hidden"></p>
-      </div>
-    </div>
-
-    <!-- ── Context menu (positioned by JS) ─────────────────────────────── -->
-    <div id="context-menu" class="context-menu hidden">
-      <button id="ctx-reply">↩ Reply</button>
-      <button id="ctx-delete" class="danger">🗑 Delete</button>
-    </div>
+          <div class="send-feedback">
+            <span id="send-status" role="status"></span>
+            <div class="failed-send hidden" id="failed-send">
+              <button type="button" id="retry-send" class="secondary-button">Retry</button>
+              <button type="button" id="discard-send" class="text-button">Discard</button>
+            </div>
+          </div>
+        </form>
+      </section>
+    </main>
   </div>
 
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script src="./app.js"></script>
+  <dialog id="settings-modal" aria-labelledby="settings-title">
+    <form id="settings-form">
+      <header class="settings-header">
+        <h2 id="settings-title">Settings</h2>
+        <button type="button" id="settings-close" class="icon-button" aria-label="Close settings" autofocus>×</button>
+      </header>
+      <div class="profile-photo">
+        <div id="settings-photo-preview" class="avatar profile-avatar" aria-hidden="true"></div>
+        <button type="button" class="secondary-button" id="settings-upload-photo-btn">Change photo</button>
+        <input type="file" id="settings-photo-input" accept="image/*" hidden>
+      </div>
+      <label for="settings-name">Display name</label>
+      <input id="settings-name" maxlength="50" autocomplete="name">
+      <label for="settings-username">Username</label>
+      <input id="settings-username" maxlength="20" autocapitalize="none" spellcheck="false" autocomplete="username" required>
+      <label for="settings-language">Preferred language</label>
+      <select id="settings-language"></select>
+      <div class="settings-option">
+        <span id="theme-label">Dark mode</span>
+        <button type="button" id="theme-toggle" class="theme-toggle" role="switch" aria-labelledby="theme-label" aria-checked="false"></button>
+      </div>
+      <label class="settings-option writing-option" for="writing-assistance">
+        <span>Writing suggestions <small>Send a draft to the language service when you pause typing.</small></span>
+        <input type="checkbox" id="writing-assistance">
+      </label>
+      <button id="settings-save" class="primary-button full-width">Save changes</button>
+      <p id="settings-result" class="form-status hidden" role="status"></p>
+    </form>
+  </dialog>
+
+  <div id="context-menu" class="context-menu hidden">
+    <button type="button" id="ctx-reply">Reply</button>
+    <button type="button" id="ctx-delete" class="danger">Delete</button>
+  </div>
 </body>
 </html>

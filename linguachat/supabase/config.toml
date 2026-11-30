@@ -1,2 +1,3 @@
 [functions.translate]
-verify_jwt = true
+# The handler validates the signed-in user through Supabase Auth.
+verify_jwt = false

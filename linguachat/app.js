@@ -1,9 +1,3 @@
-/* ═══════════════════════════════════════════════════════════════════════════
-   LinguaChat v2 — app.js
-   All features: theming, delete, reply, profiles, read receipts,
-   multi-file/audio, settings, text correction, optimistic rendering
-   ═══════════════════════════════════════════════════════════════════════════ */
-
 const SUPABASE_URL = "https://rimitxgeaelssuzmkdvh.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_SbX-JYUsjCOhA1Z2bwBUGg_EthUuWmI";
 
@@ -42,1080 +36,1249 @@ const EMOJIS = [
   "🎉","🎊","🥳","🎆","🎇","🎁","🎈","🏆","👀","💀"
 ];
 
-/* ── State ─────────────────────────────────────────────────────────────── */
+const PAGE_SIZE = 60;
+const MAX_TEXT = 3000;
+const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+
 const state = {
-  supabase: null,
-  user: null,
-  profile: null,
-  conversations: [],
-  activeConversation: null,
-  activeFriend: null,
-  realtimeChannel: null,
-  profilesCache: new Map(),
-  usernameCheckToken: 0,
-  // New v2 state
-  replyingTo: null,
-  selectMode: false,
-  selectedMessages: new Set(),
+  client: null,
+  account: null,
+  thread: null,
+  inboxRequest: 0,
+  inboxTimer: null,
+  inbox: [],
+  drafts: new Map(),
+  outbox: new Map(),
+  correctionVersion: 0,
   correctionTimer: null,
-  lastCorrectionText: "",
-  currentMessages: [],
-  pendingSetupPhoto: null
+  usernameVersion: 0,
+  photoPreviews: new Map(),
 };
 
-/* ── Helpers ───────────────────────────────────────────────────────────── */
 const $ = (id) => document.getElementById(id);
-const escapeHtml = (v) => String(v ?? "").replace(/[&<>"]/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[ch]));
+const hide = (id, hidden = true) => $(id).classList.toggle("hidden", hidden);
+const escapeHtml = (value) => String(value ?? "").replace(/[&<>"]/g, char => (
+  { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[char]
+));
 const languageName = (code) => LANGUAGES.find(([id]) => id === code)?.[1] || code || "Unknown";
-const initials = (name, email = "") => ((name || email || "?").trim().split(/\s+/).map(x => x[0]).join("").slice(0,2) || "?").toUpperCase();
-const friendlyError = (err) => err?.message || err?.error_description || "Something went wrong.";
-const displayHandle = (p) => p?.username ? `@${p.username}` : (p?.full_name || p?.email || "Unknown user");
+const handle = (profile) => profile?.username ? `@${profile.username}` : profile?.full_name || "Unknown user";
+const errorMessage = (error) => error?.message || error?.error_description || "Something went wrong.";
+const dayLabel = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
+const timeLabel = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const fullDateLabel = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const owns = (message) => message.sender_id === state.account?.id;
 
-/* ── Theme ─────────────────────────────────────────────────────────────── */
-function loadTheme() {
-  const theme = localStorage.getItem("lc-theme") || "light";
-  document.documentElement.setAttribute("data-theme", theme);
-  const toggle = $("theme-toggle");
-  if (toggle) toggle.classList.toggle("active", theme === "dark");
-}
-
-function toggleTheme() {
-  const current = document.documentElement.getAttribute("data-theme") || "light";
-  const next = current === "dark" ? "light" : "dark";
-  document.documentElement.setAttribute("data-theme", next);
-  localStorage.setItem("lc-theme", next);
-  const toggle = $("theme-toggle");
-  if (toggle) toggle.classList.toggle("active", next === "dark");
-}
-
-/* ── Avatar HTML helper ────────────────────────────────────────────────── */
-function avatarHtml(profile, size = 42) {
-  const photoUrl = profile?.profile_photo_url || profile?.avatar_url;
-  if (photoUrl) {
-    return `<img src="${escapeHtml(photoUrl)}" alt="avatar" />`;
+function messageText(message) {
+  if (!message) return "";
+  if (!owns(message) && message.target_language === state.account?.profile?.language) {
+    return message.translated_text || message.original_text || "";
   }
-  return escapeHtml(initials(profile?.full_name, profile?.email));
+  return message.original_text || "";
 }
 
-/* ── Views ─────────────────────────────────────────────────────────────── */
-function show(viewId) {
-  ["auth-view", "setup-view", "chat-view"].forEach(id => $(id).classList.toggle("hidden", id !== viewId));
+function snippet(message) {
+  const text = messageText(message);
+  const attachment = { image: "Photo", video: "Video", audio: "Audio" }[message?.message_type];
+  return attachment ? [attachment, text].filter(Boolean).join(" · ") : text;
 }
 
-function populateLanguages(selectId = "language-select") {
-  const sel = $(selectId);
-  if (sel) sel.innerHTML = LANGUAGES.map(([code, name]) => `<option value="${code}">${name}</option>`).join("");
-}
-
-/* ── Init ──────────────────────────────────────────────────────────────── */
-async function init() {
-  loadTheme();
-  populateLanguages("language-select");
-  populateLanguages("settings-language");
-
-  if (SUPABASE_URL.startsWith("YOUR_") || SUPABASE_ANON_KEY.startsWith("YOUR_")) {
-    $("auth-error").textContent = "Open app.js and add your Supabase URL and publishable key first.";
-    $("auth-error").classList.remove("hidden");
-    return;
-  }
-
-  state.supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+function preference(key, value) {
   try {
-    const { data } = await state.supabase.auth.getSession();
-    if (data.session) await handleSession(data.session);
-    else show("auth-view");
-  } catch (err) {
-    console.error("Init session error:", err);
-    show("auth-view");
+    if (value === undefined) return localStorage.getItem(key);
+    localStorage.setItem(key, value);
+  } catch {
+    // The app still works when browser storage is unavailable.
   }
-
-  state.supabase.auth.onAuthStateChange(async (_event, session) => {
-    try {
-      if (session) await handleSession(session);
-      else { state.user = null; state.profile = null; show("auth-view"); }
-    } catch (err) {
-      console.error("Auth state change error:", err);
-      show("auth-view");
-    }
-  });
-
-  wireEvents();
 }
 
-/* ── Session ───────────────────────────────────────────────────────────── */
-async function handleSession(session) {
-  state.user = session.user;
+function setTheme(dark) {
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  $("theme-toggle").setAttribute("aria-checked", String(dark));
+}
+
+function show(view) {
+  for (const id of ["auth-view", "setup-view", "chat-view"]) hide(id, id !== view);
+}
+
+function status(id, text = "", isError = false) {
+  $(id).textContent = text;
+  $(id).classList.toggle("error-text", isError);
+  if (["auth-error", "setup-error", "settings-result"].includes(id)) hide(id, !text);
+}
+
+function httpUrl(value) {
   try {
-    const profile = await loadMyProfile();
-    if (!profile || !profile.username) {
-      const displayName = session.user.user_metadata?.full_name || session.user.email?.split("@")[0] || "User";
-      $("language-select").value = profile?.language || "en";
-      $("setup-view").dataset.defaultName = displayName;
-      $("username-input").value = profile?.username || "";
-      updateSetupPhotoPreview(profile);
-      await suggestUsername(displayName, session.user.email);
-      show("setup-view");
-      return;
-    }
-    state.profile = profile;
-    $("my-language-label").textContent = `${languageName(profile.language)} · @${profile.username}`;
-    show("chat-view");
-    await loadConversations();
-  } catch (err) {
-    console.error("handleSession error:", err);
-    $("auth-error").textContent = friendlyError(err);
-    $("auth-error").classList.remove("hidden");
-    show("auth-view");
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) ? url.href : "";
+  } catch {
+    return "";
   }
 }
 
-async function loadMyProfile() {
-  const { data, error } = await state.supabase.from("profiles")
-    .select("*")
-    .eq("id", state.user.id).maybeSingle();
+function avatar(profile) {
+  const url = httpUrl(profile?.profile_photo_url) || httpUrl(profile?.avatar_url);
+  const letters = (profile?.full_name || profile?.username || profile?.email || "?").trim()
+    .split(/\s+/).slice(0, 2).map(word => [...word][0]).join("").toUpperCase();
+  return url ? `<img src="${escapeHtml(url)}" alt="" referrerpolicy="no-referrer">` : escapeHtml(letters || "?");
+}
+
+function slug(value) {
+  return value.toLowerCase().replace(/[^a-z0-9_]/g, "").slice(0, 20);
+}
+
+async function lookupProfile(name) {
+  const { data, error } = await state.client.rpc("find_chat_profile", { handle: name }).maybeSingle();
   if (error) throw error;
   return data;
 }
 
-function updateSetupPhotoPreview(profile) {
-  const el = $("setup-photo-preview");
-  const photoUrl = profile?.profile_photo_url || profile?.avatar_url;
-  if (photoUrl) el.innerHTML = `<img src="${escapeHtml(photoUrl)}" alt="avatar" />`;
-  else el.textContent = initials(profile?.full_name, profile?.email);
-}
-
-/* ── Username ──────────────────────────────────────────────────────────── */
-function slugifyUsername(raw) {
-  return String(raw || "").toLowerCase().replace(/[^a-z0-9_]/g, "").slice(0, 20);
-}
-
-async function suggestUsername(name, email) {
-  let base = slugifyUsername(name) || slugifyUsername(email?.split("@")[0]) || "user";
-  if (base.length < 3) base = (base + "user").slice(0, 3);
-  let candidate = base;
-  for (let i = 0; i < 6; i++) {
-    const taken = await usernameTaken(candidate);
-    if (!taken) { $("username-input").value = candidate; return; }
-    candidate = `${base}${Math.floor(1000 + Math.random() * 9000)}`.slice(0, 20);
+function resetAccount() {
+  clearTimeout(state.inboxTimer);
+  clearTimeout(state.thread?.refreshTimer);
+  const old = state.account;
+  state.account = null;
+  if (old?.channel) void state.client.removeChannel(old.channel);
+  state.thread = null;
+  state.inbox = [];
+  state.drafts.clear();
+  state.outbox.clear();
+  state.usernameVersion++;
+  clearCorrection();
+  for (const id of state.photoPreviews.keys()) clearPhotoPreview(id);
+  for (const id of ["friend-handle", "message-input", "settings-photo-input", "setup-photo-input", "media-input"]) {
+    $(id).value = "";
   }
-  $("username-input").value = candidate;
-}
-
-async function usernameTaken(username) {
-  if (!username) return false;
-  const { data, error } = await state.supabase.from("profiles").select("id").ilike("username", username).maybeSingle();
-  if (error) throw error;
-  return !!(data && data.id !== state.user?.id);
-}
-
-function validateUsernameFormat(username) {
-  if (!/^[a-zA-Z0-9_]{3,20}$/.test(username)) return "Username must be 3-20 characters: letters, numbers, underscores only.";
-  return null;
-}
-
-async function onUsernameInput() {
-  const raw = $("username-input").value;
-  const username = slugifyUsername(raw);
-  if (raw !== username) $("username-input").value = username;
-  const status = $("username-status");
-  const formatError = validateUsernameFormat(username);
-  if (formatError) { status.textContent = formatError; status.className = "tiny error-text"; return; }
-  const token = ++state.usernameCheckToken;
-  status.textContent = "Checking availability...";
-  status.className = "tiny muted";
-  try {
-    const taken = await usernameTaken(username);
-    if (token !== state.usernameCheckToken) return;
-    if (taken) { status.textContent = "That username is already taken."; status.className = "tiny error-text"; }
-    else { status.textContent = "Username is available."; status.className = "tiny success-text"; }
-  } catch (err) {
-    if (token !== state.usernameCheckToken) return;
-    status.textContent = friendlyError(err); status.className = "tiny error-text";
+  for (const id of ["friend-result", "send-status", "setup-error", "settings-result"]) status(id);
+  for (const id of ["conversation-list", "message-rows", "attachment-list", "reply-preview-text", "correction-text", "chat-title", "chat-head-avatar"]) {
+    $(id).replaceChildren();
   }
+  delete $("chat-head-avatar").dataset.content;
+  $("settings-modal").close();
+  hideContextMenu();
+  showInbox(false);
+  hide("active-chat");
+  hide("empty-chat", false);
 }
 
-/* ── Profile Photo Upload ──────────────────────────────────────────────── */
-async function uploadProfilePhoto(file) {
-  if (!file || !file.type.startsWith("image/")) throw new Error("Please select an image file.");
-  if (file.size > 5 * 1024 * 1024) throw new Error("Photo must be under 5 MB.");
-  const ext = (file.name.split(".").pop() || "jpg").toLowerCase();
-  const path = `${state.user.id}/${Date.now()}.${ext}`;
-  const { error } = await state.supabase.storage.from(PROFILE_BUCKET).upload(path, file, { contentType: file.type, upsert: false });
-  if (error) throw error;
-  const { data: pub } = state.supabase.storage.from(PROFILE_BUCKET).getPublicUrl(path);
-  return pub.publicUrl;
-}
-
-/* ── Save Profile (setup) ──────────────────────────────────────────────── */
-async function saveProfile() {
-  const language = $("language-select").value;
-  const username = slugifyUsername($("username-input").value);
-  const name = $("setup-view").dataset.defaultName || state.user.email?.split("@")[0] || "User";
-  const formatError = validateUsernameFormat(username);
-  $("setup-error").classList.add("hidden");
-  if (formatError) {
-    $("setup-error").textContent = formatError;
-    $("setup-error").classList.remove("hidden");
+async function syncSession(session) {
+  if (!session) {
+    resetAccount();
+    $("google-sign-in").disabled = false;
+    show("auth-view");
     return;
   }
-  $("save-profile").disabled = true;
+  if (state.account?.id === session.user.id) return;
+  resetAccount();
+  const account = { id: session.user.id, user: session.user, profile: null };
+  state.account = account;
   try {
-    let profilePhotoUrl = null;
-    if (state.pendingSetupPhoto) {
-      profilePhotoUrl = await uploadProfilePhoto(state.pendingSetupPhoto);
-      state.pendingSetupPhoto = null;
+    const { data, error } = await state.client.from("profiles").select("*").eq("id", account.id).maybeSingle();
+    if (state.account !== account) return;
+    if (error) throw error;
+    if (data?.username) {
+      enterChat(account, data);
+      return;
     }
-    const upsertData = {
-      id: state.user.id,
-      email: state.user.email.toLowerCase(),
+    const { user } = account;
+    const name = user.user_metadata?.full_name || user.email?.split("@")[0] || "User";
+    $("setup-view").dataset.defaultName = name;
+    $("language-select").value = data?.language || "en";
+    $("setup-photo-preview").innerHTML = avatar(data || { full_name: name });
+    $("username-input").value = "";
+    status("username-status");
+    show("setup-view");
+    const version = ++state.usernameVersion;
+    const base = (slug(name) || "user").padEnd(3, "_");
+    let suggested = base;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (!await lookupProfile(`@${suggested}`)) break;
+      suggested = `${base.slice(0, 16)}${crypto.getRandomValues(new Uint16Array(1))[0] % 9000 + 1000}`;
+    }
+    if (state.account === account && version === state.usernameVersion) {
+      $("username-input").value = suggested;
+      checkUsername();
+    }
+  } catch (error) {
+    if (state.account !== account) return;
+    if (!$("setup-view").classList.contains("hidden")) {
+      status("username-status", "Availability check failed. You can still save a username.", true);
+      return;
+    }
+    state.account = null;
+    $("google-sign-in").disabled = false;
+    status("auth-error", errorMessage(error), true);
+    show("auth-view");
+  }
+}
+
+async function checkUsername() {
+  const version = ++state.usernameVersion;
+  const input = $("username-input");
+  input.value = slug(input.value);
+  const username = input.value;
+  const account = state.account;
+  if (username.length < 3) {
+    status("username-status", "Use 3–20 letters, numbers, or underscores.", true);
+    return;
+  }
+  status("username-status", "Checking availability…");
+  try {
+    const found = await lookupProfile(`@${username}`);
+    if (version !== state.usernameVersion || account !== state.account) return;
+    status("username-status", found ? "That username is taken." : "Username available.", Boolean(found));
+  } catch {
+    if (version === state.usernameVersion && account === state.account) {
+      status("username-status", "Could not check availability. Try saving your profile.", true);
+    }
+  }
+}
+
+function extension(file) {
+  return /\.([a-z0-9]{1,10})$/i.exec(file.name)?.[1]?.toLowerCase() || "bin";
+}
+
+function validatePhoto(file) {
+  if (!file.type.startsWith("image/") || !file.size) throw new Error("Choose a valid image file.");
+  if (file.size > MAX_PHOTO_BYTES) throw new Error("Choose a profile photo under 5 MB.");
+}
+
+function clearPhotoPreview(id) {
+  const url = state.photoPreviews.get(id);
+  if (url) URL.revokeObjectURL(url);
+  state.photoPreviews.delete(id);
+}
+
+function previewPhoto(prefix, resultId) {
+  const input = $(`${prefix}-photo-input`);
+  const file = input.files[0];
+  if (!file) return;
+  try {
+    validatePhoto(file);
+    const id = `${prefix}-photo-preview`;
+    clearPhotoPreview(id);
+    const url = URL.createObjectURL(file);
+    state.photoPreviews.set(id, url);
+    $(id).innerHTML = `<img src="${url}" alt="">`;
+    status(resultId);
+  } catch (error) {
+    input.value = "";
+    const id = `${prefix}-photo-preview`;
+    clearPhotoPreview(id);
+    $(id).innerHTML = avatar(state.account.profile || { full_name: $("setup-view").dataset.defaultName });
+    status(resultId, errorMessage(error), true);
+  }
+}
+
+async function uploadPhoto(file, account) {
+  validatePhoto(file);
+  const path = `${account.id}/${crypto.randomUUID()}.${extension(file)}`;
+  const bucket = state.client.storage.from(PROFILE_BUCKET);
+  const { error } = await bucket.upload(path, file, { contentType: file.type });
+  if (error) throw error;
+  return bucket.getPublicUrl(path).data.publicUrl;
+}
+
+async function saveProfile(event) {
+  event.preventDefault();
+  const account = state.account;
+  const button = $("save-profile");
+  if (!account || button.disabled) return;
+  status("setup-error");
+  button.disabled = true;
+  try {
+    const username = slug($("username-input").value);
+    if (username.length < 3) throw new Error("Use at least 3 characters for your username.");
+    const profile = {
+      id: account.id,
+      email: account.user.email.toLowerCase(),
       username,
-      full_name: name,
-      avatar_url: state.user.user_metadata?.avatar_url || null,
-      language
+      full_name: $("setup-view").dataset.defaultName,
+      avatar_url: account.user.user_metadata?.avatar_url || null,
+      language: $("language-select").value,
     };
-    if (profilePhotoUrl) upsertData.profile_photo_url = profilePhotoUrl;
-    const { data, error } = await state.supabase.from("profiles").upsert(upsertData).select().single();
-    if (error) {
-      if (error.code === "23505") throw new Error("That username was just taken — try another.");
-      throw error;
-    }
-    state.profile = data;
-    await handleSession({ user: state.user });
-  } catch (err) {
-    $("setup-error").textContent = friendlyError(err);
-    $("setup-error").classList.remove("hidden");
+    const file = $("setup-photo-input").files[0];
+    if (file) profile.profile_photo_url = await uploadPhoto(file, account);
+    if (state.account !== account) return;
+    const { data, error } = await state.client.from("profiles").upsert(profile).select().single();
+    if (error) throw error;
+    if (state.account !== account) return;
+    clearPhotoPreview("setup-photo-preview");
+    $("setup-photo-input").value = "";
+    enterChat(account, data);
+  } catch (error) {
+    if (state.account === account) status("setup-error", error.code === "23505" ? "That username is already taken." : errorMessage(error), true);
   } finally {
-    $("save-profile").disabled = false;
+    button.disabled = false;
   }
 }
 
-/* ── Auth ──────────────────────────────────────────────────────────────── */
 async function signIn() {
-  const { error } = await state.supabase.auth.signInWithOAuth({
-    provider: "google",
-    options: { redirectTo: window.location.href.split("#")[0] }
-  });
-  if (error) {
-    $("auth-error").textContent = friendlyError(error);
-    $("auth-error").classList.remove("hidden");
-  }
-}
-
-async function signOut() {
-  if (state.realtimeChannel) await state.supabase.removeChannel(state.realtimeChannel);
-  await state.supabase.auth.signOut();
-}
-
-/* ── Find profiles ─────────────────────────────────────────────────────── */
-async function findProfileByEmail(email) {
-  const normalized = email.trim().toLowerCase();
-  if (normalized === state.user.email.toLowerCase()) throw new Error("You cannot start a chat with yourself.");
-  const cacheKey = `e:${normalized}`;
-  const cached = state.profilesCache.get(cacheKey);
-  if (cached) return cached;
-  const { data, error } = await state.supabase.from("profiles").select("*").eq("email", normalized).maybeSingle();
-  if (error) throw error;
-  if (!data) throw new Error("No LinguaChat account was found for that email.");
-  cacheProfile(data);
-  return data;
-}
-
-async function findProfileByUsername(username) {
-  const normalized = username.replace(/^@/, "").trim().toLowerCase();
-  if (normalized === state.profile.username?.toLowerCase()) throw new Error("You cannot start a chat with yourself.");
-  const cacheKey = `u:${normalized}`;
-  const cached = state.profilesCache.get(cacheKey);
-  if (cached) return cached;
-  const { data, error } = await state.supabase.from("profiles").select("*").ilike("username", normalized).maybeSingle();
-  if (error) throw error;
-  if (!data) throw new Error("No LinguaChat account was found for that username.");
-  cacheProfile(data);
-  return data;
-}
-
-function cacheProfile(p) {
-  state.profilesCache.set(`e:${p.email.toLowerCase()}`, p);
-  if (p.username) state.profilesCache.set(`u:${p.username.toLowerCase()}`, p);
-}
-
-async function findFriend(rawHandle) {
-  const value = rawHandle.trim();
-  if (!value) throw new Error("Enter a username or email to start chatting.");
-  return /\S+@\S+\.\S+/.test(value) ? findProfileByEmail(value) : findProfileByUsername(value);
-}
-
-/* ── Start chat ────────────────────────────────────────────────────────── */
-async function startChat() {
-  const btn = $("start-chat");
-  btn.disabled = true;
-  $("friend-result").textContent = "Searching...";
+  const button = $("google-sign-in");
+  button.disabled = true;
+  status("auth-error");
   try {
-    const friend = await findFriend($("friend-handle").value);
-
-    // Check if a conversation with this friend already exists
-    const existing = state.conversations.find(c => c.friend?.id === friend.id);
-    if (existing) {
-      $("friend-handle").value = "";
-      $("friend-result").textContent = `Opened existing chat with ${displayHandle(friend)}`;
-      await openConversation(existing);
-      return;
-    }
-
-    const { data: conversation, error: convError } = await state.supabase.from("conversations").insert({ created_by: state.user.id }).select().single();
-    if (convError) {
-      if (convError.code === "23505") throw new Error("A chat with this person may already exist. Refresh the conversation list.");
-      throw convError;
-    }
-    const { error: memberError } = await state.supabase.from("conversation_members").insert([
-      { conversation_id: conversation.id, user_id: state.user.id },
-      { conversation_id: conversation.id, user_id: friend.id }
-    ]);
-    if (memberError) throw memberError;
-    $("friend-handle").value = "";
-    $("friend-result").textContent = `${displayHandle(friend)} · ${languageName(friend.language)}`;
-    await loadConversations();
-    const created = state.conversations.find(c => c.id === conversation.id);
-    if (created) await openConversation(created);
-  } catch (err) {
-    $("friend-result").textContent = friendlyError(err);
-  } finally {
-    btn.disabled = false;
-  }
-}
-
-/* ── Conversations ─────────────────────────────────────────────────────── */
-async function loadConversations() {
-  try {
-    const { data: memberships, error: memError } = await state.supabase.from("conversation_members").select("conversation_id").eq("user_id", state.user.id);
-    if (memError) throw memError;
-    const ids = memberships.map(x => x.conversation_id);
-    if (!ids.length) {
-      state.conversations = [];
-      renderConversationList();
-      return;
-    }
-    const { data: conversations, error: convError } = await state.supabase.from("conversations").select("id,created_at,updated_at").in("id", ids).order("updated_at", { ascending: false });
-    if (convError) throw convError;
-    const { data: members, error: membersError } = await state.supabase.from("conversation_members").select("conversation_id,user_id").in("conversation_id", ids);
-    if (membersError) throw membersError;
-    const friendIds = [...new Set(members.map(x => x.user_id).filter(id => id !== state.user.id))];
-    const profiles = friendIds.length ? (await state.supabase.from("profiles").select("*").in("id", friendIds)).data : [];
-    profiles?.forEach(p => cacheProfile(p));
-    const profileById = new Map((profiles || []).map(p => [p.id, p]));
-
-    // Batch-fetch last messages for all conversations at once
-    const lastMsgPromises = (conversations || []).map(c =>
-      state.supabase.from("messages")
-        .select("message_type,original_text,translated_text,media_url,created_at,sender_id,conversation_id")
-        .eq("conversation_id", c.id).order("created_at", { ascending: false }).limit(1).maybeSingle()
-    );
-    const lastMsgResults = await Promise.all(lastMsgPromises);
-    const lastMsgByConv = new Map();
-    lastMsgResults.forEach(r => {
-      if (r.data) lastMsgByConv.set(r.data.conversation_id, r.data);
+    const { error } = await state.client.auth.signInWithOAuth({
+      provider: "google", options: { redirectTo: location.origin + location.pathname },
     });
-
-    const result = [];
-    for (const c of (conversations || [])) {
-      const friendMember = members.find(m => m.conversation_id === c.id && m.user_id !== state.user.id);
-      const friend = friendMember ? profileById.get(friendMember.user_id) : null;
-      const lastMessage = lastMsgByConv.get(c.id) || null;
-      result.push({ ...c, friend, lastMessage });
-    }
-    state.conversations = result;
-    renderConversationList();
-  } catch (err) {
-    console.error("Failed to load conversations:", err);
+    if (error) throw error;
+  } catch (error) {
+    status("auth-error", errorMessage(error), true);
+    button.disabled = false;
   }
 }
 
-function previewFor(lastMessage) {
-  if (!lastMessage) return "No messages yet";
-  const mine = lastMessage.sender_id === state.user.id;
-  const caption = mine ? lastMessage.original_text : lastMessage.translated_text;
-  if (lastMessage.message_type === "image") return caption ? `📷 ${caption}` : "📷 Photo";
-  if (lastMessage.message_type === "video") return caption ? `🎥 ${caption}` : "🎥 Video";
-  if (lastMessage.message_type === "audio") return "🎵 Audio";
-  return caption || "";
+async function signOut(event) {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const { error } = await state.client.auth.signOut({ scope: "local" });
+    if (error) throw error;
+    void syncSession(null);
+  } catch (error) {
+    const target = state.account?.profile ? "friend-result" : "setup-error";
+    status(target, errorMessage(error), true);
+  } finally {
+    button.disabled = false;
+  }
 }
 
-function renderConversationList() {
-  if (!state.conversations.length) {
-    $("conversation-list").innerHTML = `<div class="tiny muted" style="padding:14px 16px">No conversations yet.</div>`;
+function enterChat(account, profile) {
+  account.profile = profile;
+  updateAccountLabel();
+  show("chat-view");
+  status("inbox-state", "Loading conversations…");
+  void loadInbox();
+  subscribe(account);
+}
+
+function updateAccountLabel() {
+  const { profile } = state.account;
+  $("my-language-label").textContent = `${handle(profile)} · ${languageName(profile.language)}`;
+}
+
+async function startChat(event) {
+  event.preventDefault();
+  const account = state.account;
+  const button = $("start-chat");
+  if (button.disabled || !account) return;
+  const input = $("friend-handle");
+  const query = input.value.trim();
+  if (!query) return;
+  button.disabled = true;
+  status("friend-result", "Finding account…");
+  try {
+    const friend = await lookupProfile(query);
+    if (state.account !== account) return;
+    if (!friend?.username) throw new Error("No account found. Check the username or email.");
+    if (friend.id === account.id) throw new Error("Enter another person's username or email.");
+    const { data: id, error } = await state.client.rpc("start_direct_chat", { friend_id: friend.id });
+    if (error) throw error;
+    if (state.account !== account) return;
+    input.value = "";
+    status("friend-result");
+    openThread({ id, friend });
+    if (matchMedia("(max-width: 720px)").matches) $("chat-title").focus();
+    void loadInbox();
+  } catch (error) {
+    if (state.account === account) status("friend-result", errorMessage(error), true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function loadInbox() {
+  const account = state.account;
+  const request = ++state.inboxRequest;
+  let conversations = [];
+  try {
+    const { data, error } = await state.client.rpc("list_direct_chats");
+    if (error) throw error;
+    conversations = data || [];
+  } catch (error) {
+    if (state.account === account && request === state.inboxRequest) {
+      status("inbox-state", `Could not load conversations. ${errorMessage(error)}`, true);
+    }
     return;
   }
-  $("conversation-list").innerHTML = state.conversations.map(c => {
-    const f = c.friend || { full_name: "Unknown user", email: "", language: "en" };
-    return `<button class="conversation-item ${state.activeConversation?.id === c.id ? "active" : ""}" data-conversation-id="${c.id}">
-      <div class="avatar">${avatarHtml(f)}</div>
-      <div class="conversation-main">
-        <strong>${escapeHtml(displayHandle(f))}</strong>
-        <div class="preview tiny muted">${escapeHtml(previewFor(c.lastMessage))}</div>
-      </div>
+  if (state.account !== account || request !== state.inboxRequest) return;
+  state.inbox = conversations;
+  status("inbox-state", conversations.length ? "" : "No conversations yet.");
+  renderInbox();
+  const active = conversations.find(chat => chat.id === state.thread?.id);
+  if (active) {
+    state.thread.friend = active.friend;
+    renderChatHeader();
+  }
+}
+
+function scheduleInbox() {
+  clearTimeout(state.inboxTimer);
+  state.inboxTimer = setTimeout(loadInbox, 160);
+}
+
+function renderInbox() {
+  const focused = document.activeElement?.closest(".conversation-item")?.dataset.chatId;
+  $("conversation-list").innerHTML = state.inbox.map(chat => {
+    const last = chat.last_message;
+    const active = chat.id === state.thread?.id;
+    return `<button type="button" class="conversation-item${active ? " active" : ""}" data-chat-id="${chat.id}"${active ? ' aria-current="true"' : ""}>
+      <span class="avatar">${avatar(chat.friend)}</span>
+      <span class="conversation-main">
+        <span class="conversation-name"><strong>${escapeHtml(handle(chat.friend))}</strong>
+        ${last ? `<time datetime="${escapeHtml(last.created_at)}">${timeLabel.format(new Date(last.created_at))}</time>` : ""}</span>
+        <span class="preview">${escapeHtml(snippet(last) || "No messages yet")}</span>
+      </span>
     </button>`;
   }).join("");
-  document.querySelectorAll(".conversation-item").forEach(btn => btn.addEventListener("click", () => {
-    const c = state.conversations.find(x => x.id === btn.dataset.conversationId);
-    if (c) openConversation(c);
-  }));
-}
-
-/* ── Open conversation ─────────────────────────────────────────────────── */
-async function openConversation(conversation) {
-  state.activeConversation = conversation;
-  state.activeFriend = conversation.friend;
-  exitSelectMode();
-  cancelReply();
-  $("empty-chat").classList.add("hidden");
-  $("active-chat").classList.remove("hidden");
-  $("chat-title").textContent = displayHandle(conversation.friend);
-  $("chat-subtitle").textContent = `${languageName(conversation.friend?.language)} · you write in ${languageName(state.profile.language)}`;
-  // Avatar in chat head
-  const headAvatar = $("chat-head-avatar");
-  headAvatar.innerHTML = avatarHtml(conversation.friend, 36);
-  renderConversationList();
-  try {
-    await loadMessages();
-    subscribeToMessages();
-    await markMessagesAsRead();
-  } catch (err) {
-    console.error("openConversation error:", err);
-    $("send-status").textContent = friendlyError(err);
+  if (focused) {
+    [...$("conversation-list").children].find(row => row.dataset.chatId === focused)?.focus({ preventScroll: true });
   }
 }
 
-/* ── Messages ──────────────────────────────────────────────────────────── */
-async function loadMessages() {
-  if (!state.activeConversation) return;
-  const { data, error } = await state.supabase.from("messages")
-    .select("*")
-    .eq("conversation_id", state.activeConversation.id)
-    .order("created_at", { ascending: true });
-  if (error) throw error;
-  state.currentMessages = data || [];
-  renderMessages(state.currentMessages);
+function showInbox(focus = true) {
+  $("chat-view").classList.remove("thread-open");
+  if (focus) ($("conversation-list").querySelector('[aria-current="true"]') || $("friend-handle")).focus();
 }
 
-function renderMessages(messages) {
-  const msgMap = new Map(messages.map(m => [m.id, m]));
-  $("message-list").innerHTML = messages.map(m => {
-    const mine = m.sender_id === state.user.id;
-    const visibleText = mine ? m.original_text : (m.translated_text || m.original_text);
-    const translated = !mine && m.translated_text && m.original_text && m.original_text !== m.translated_text;
-    const note = translated ? `Translated to ${languageName(state.profile.language)}` : "";
+function renderChatHeader() {
+  const { friend } = state.thread;
+  $("chat-title").textContent = handle(friend);
+  $("chat-subtitle").textContent = `Prefers ${languageName(friend.language)}`;
+  const content = avatar(friend);
+  if ($("chat-head-avatar").dataset.content !== content) {
+    $("chat-head-avatar").innerHTML = content;
+    $("chat-head-avatar").dataset.content = content;
+  }
+}
 
-    // Media
-    let mediaHtml = "";
-    if (m.media_url) {
-      if (m.message_type === "video") mediaHtml = `<video class="bubble-media" src="${escapeHtml(m.media_url)}" controls playsinline></video>`;
-      else if (m.message_type === "audio") mediaHtml = `<audio class="bubble-audio" src="${escapeHtml(m.media_url)}" controls></audio>`;
-      else mediaHtml = `<img class="bubble-media" src="${escapeHtml(m.media_url)}" alt="Shared photo" loading="lazy" />`;
+function openThread(chat) {
+  if (state.thread?.id === chat.id) {
+    $("chat-view").classList.add("thread-open");
+    markRead();
+    return;
+  }
+  clearTimeout(state.thread?.refreshTimer);
+  const thread = {
+    id: chat.id, friend: chat.friend, messages: new Map(), cursor: null, hasOlder: false,
+    request: 0, olderLoading: false, ready: false, selecting: false, selected: new Set(),
+    revisions: new Map(), revision: 0, readInFlight: false, refreshTimer: null,
+  };
+  state.thread = thread;
+  $("chat-view").classList.add("thread-open");
+  hide("empty-chat");
+  hide("active-chat", false);
+  $("message-rows").replaceChildren();
+  hide("older-messages");
+  hide("latest-message");
+  hideContextMenu();
+  renderChatHeader();
+  renderInbox();
+  renderComposer();
+  void loadLatest(thread);
+}
+
+const compareMessages = (a, b) => {
+  // Postgres timestamps can have microseconds. Normalize the fractional part
+  // without rounding to JavaScript Date's millisecond precision.
+  const timestamp = (value) => value.replace(/(?:\.(\d+))?(?:\+00:00|Z)$/, (_, fraction = "") => (
+    `.${fraction.padEnd(6, "0")}Z`
+  ));
+  return timestamp(a.created_at).localeCompare(timestamp(b.created_at)) || a.id.localeCompare(b.id);
+};
+
+function history(id) {
+  return state.client.from("messages").select("*").eq("conversation_id", id)
+    .order("created_at", { ascending: false }).order("id", { ascending: false }).limit(PAGE_SIZE);
+}
+
+function updateMessage(thread, message, id = message.id) {
+  thread.revisions.set(id, ++thread.revision);
+  if (message) thread.messages.set(id, message);
+  else thread.messages.delete(id);
+}
+
+async function loadLatest(thread) {
+  const request = ++thread.request;
+  const revision = thread.revision;
+  if (!thread.ready) status("history-state", "Loading messages…");
+  try {
+    const { data, error } = await history(thread.id);
+    if (error) throw error;
+    if (state.thread !== thread || thread.request !== request) return;
+    const oldest = data.at(-1);
+    const fetched = new Set(data.map(message => message.id));
+    for (const [id, message] of thread.messages) {
+      const inWindow = data.length < PAGE_SIZE || compareMessages(message, oldest) >= 0;
+      if (inWindow && !fetched.has(id) && !(thread.revisions.get(id) > revision)) thread.messages.delete(id);
     }
+    for (const message of data) {
+      if (!(thread.revisions.get(message.id) > revision)) thread.messages.set(message.id, message);
+    }
+    if (!thread.ready) {
+      thread.cursor = oldest;
+      thread.hasOlder = data.length === PAGE_SIZE;
+    }
+    const firstLoad = !thread.ready;
+    thread.ready = true;
+    renderMessages({ follow: firstLoad });
+    markRead();
+  } catch (error) {
+    if (state.thread !== thread || request !== thread.request) return;
+    status("history-state", "Could not load messages. Use Refresh to try again.", true);
+    console.error("Message history request failed", error);
+  }
+}
 
-    // Reply quote
-    let replyHtml = "";
-    if (m.reply_to_id) {
-      const parent = msgMap.get(m.reply_to_id);
-      if (parent) {
-        const parentText = mine ? (parent.original_text || parent.translated_text) : (parent.translated_text || parent.original_text);
-        const snippet = (parentText || "Media").slice(0, 80);
-        replyHtml = `<div class="reply-quote" data-jump-to="${m.reply_to_id}">${escapeHtml(snippet)}</div>`;
+async function loadOlder() {
+  const thread = state.thread;
+  if (!thread?.hasOlder || thread.olderLoading) return;
+  thread.olderLoading = true;
+  const button = $("older-messages");
+  button.disabled = true;
+  button.textContent = "Loading…";
+  const revision = thread.revision;
+  try {
+    const { id, created_at: date } = thread.cursor;
+    const { data, error } = await history(thread.id).or(`created_at.lt.${date},and(created_at.eq.${date},id.lt.${id})`);
+    if (error) throw error;
+    if (state.thread !== thread) return;
+    for (const message of data) {
+      if (!(thread.revisions.get(message.id) > revision)) thread.messages.set(message.id, message);
+    }
+    thread.cursor = data.at(-1) || thread.cursor;
+    thread.hasOlder = data.length === PAGE_SIZE;
+    renderMessages({ prepend: true });
+  } catch {
+    if (state.thread === thread) status("history-state", "Could not load older messages. Please try again.", true);
+  } finally {
+    thread.olderLoading = false;
+    if (state.thread === thread) updateHistoryButton();
+  }
+}
+
+function updateHistoryButton() {
+  const thread = state.thread;
+  hide("older-messages", !thread?.hasOlder);
+  $("older-messages").disabled = Boolean(thread?.olderLoading);
+  $("older-messages").textContent = thread?.olderLoading ? "Loading…" : "Load earlier messages";
+}
+
+function scheduleThreadRefresh(thread) {
+  clearTimeout(thread.refreshTimer);
+  thread.refreshTimer = setTimeout(() => {
+    if (state.thread === thread) void loadLatest(thread);
+  }, 180);
+}
+
+function subscribe(account) {
+  const client = state.client;
+  const live = (event, table) => ({ event, table, schema: "public" });
+  account.channel = client.channel(`inbox-${account.id}`)
+    .on("postgres_changes", { ...live("INSERT", "conversation_members"), filter: `user_id=eq.${account.id}` }, () => {
+      if (account === state.account) scheduleInbox();
+    })
+    .on("postgres_changes", live("INSERT", "messages"), ({ new: message }) => {
+      if (account !== state.account) return;
+      const thread = state.thread;
+      if (thread?.id === message.conversation_id) {
+        updateMessage(thread, message);
+        renderMessages();
+        markRead();
       }
+      scheduleInbox();
+    })
+    .on("postgres_changes", live("UPDATE", "messages"), ({ new: message }) => {
+      const thread = state.thread;
+      if (account !== state.account || thread?.id !== message.conversation_id) return;
+      if (!thread.messages.has(message.id) && thread.ready && !thread.olderLoading) return;
+      updateMessage(thread, message);
+      renderMessages();
+    })
+    .on("postgres_changes", live("UPDATE", "conversations"), ({ new: chat }) => {
+      if (account !== state.account || !chat.last_deleted_message_id) return;
+      const thread = state.thread;
+      if (thread?.id === chat.id) {
+        removeMessage(thread, chat.last_deleted_message_id);
+        scheduleThreadRefresh(thread);
+      }
+      scheduleInbox();
+    })
+    .subscribe(connection => {
+      if (account !== state.account) return;
+      const connected = connection === "SUBSCRIBED";
+      $("connection-state").dataset.state = connected ? "live" : "offline";
+      $("connection-state").textContent = connected ? "Live" : "Reconnecting…";
+      hide("connection-notice", connected);
+      if (connected) {
+        scheduleInbox();
+        if (state.thread) scheduleThreadRefresh(state.thread);
+      }
+    });
+  $("connection-state").dataset.state = "connecting";
+  $("connection-state").textContent = "Connecting…";
+  hide("connection-notice");
+}
+
+function removeMessage(thread, id) {
+  updateMessage(thread, null, id);
+  thread.selected.delete(id);
+  const draft = state.drafts.get(thread.id);
+  if (draft?.reply?.id === id) {
+    draft.reply = null;
+    renderReply();
+  }
+  renderMessages();
+}
+
+function nearBottom() {
+  const list = $("message-list");
+  return list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+}
+
+function scrollToLatest() {
+  const list = $("message-list");
+  list.scrollTop = list.scrollHeight;
+  hide("latest-message");
+  markRead();
+}
+
+function markRead() {
+  const thread = state.thread;
+  if (!thread?.ready || thread.readInFlight || document.hidden || !nearBottom()
+      || !$("chat-view").classList.contains("thread-open")) return;
+  const ids = [...thread.messages.values()].filter(message => !owns(message) && !message.read_at).map(message => message.id);
+  if (!ids.length) return;
+  thread.readInFlight = true;
+  void state.client.rpc("read_chat_messages", { chat_id: thread.id, message_ids: ids }).then(({ error }) => {
+    if (state.thread !== thread) return;
+    thread.readInFlight = false;
+    if (error) return;
+    for (const id of ids) {
+      const message = thread.messages.get(id);
+      if (message && !message.read_at) updateMessage(thread, { ...message, read_at: new Date().toISOString() });
     }
+    markRead();
+  }, () => { thread.readInFlight = false; });
+}
 
-    const textHtml = visibleText ? `<div class="bubble-text">${escapeHtml(visibleText)}</div>` : "";
-    const time = new Date(m.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+function translationLabels(message) {
+  if (owns(message) || !message.original_text || !message.target_language) return {};
+  if (message.target_language !== state.account.profile.language) {
+    return { note: message.translated_text ? "From an earlier language preference" : "" };
+  }
+  if (message.translated_text && message.translated_text !== message.original_text) {
+    return { original: message.original_text, note: `Translated to ${languageName(message.target_language)}` };
+  }
+  if (!message.translated_text && message.original_language !== message.target_language) {
+    return { note: "Translation unavailable · original shown" };
+  }
+  return {};
+}
 
-    // Seen
-    const seenHtml = (mine && m.read_at) ? `<div class="seen-label">Seen</div>` : "";
-    // Optimistic
-    const sendingHtml = m._optimistic ? `<div class="sending-label">Sending...</div>` : "";
+function mediaMarkup(message) {
+  if (message.pending && message.fileName) {
+    return `<div class="attachment-name">${escapeHtml(message.fileName)}</div>`;
+  }
+  const url = escapeHtml(httpUrl(message.media_url));
+  if (!url) return "";
+  if (message.message_type === "video") return `<video class="bubble-media" src="${url}" controls playsinline preload="metadata"></video>`;
+  if (message.message_type === "audio") return `<audio class="bubble-audio" src="${url}" controls preload="none"></audio>`;
+  return `<a href="${url}" target="_blank" rel="noopener noreferrer" class="photo-link" aria-label="Open shared photo"><img class="bubble-media" src="${url}" alt="Shared photo" loading="lazy" decoding="async"></a>`;
+}
 
-    // Select mode
-    const selectableClass = state.selectMode ? "selectable" : "";
-    const selectedClass = state.selectedMessages.has(m.id) ? "selected" : "";
-    const checkHtml = state.selectMode ? `<div class="select-check">${state.selectedMessages.has(m.id) ? "✓" : ""}</div>` : "";
+function renderMessages({ follow = false, prepend = false } = {}) {
+  const thread = state.thread;
+  if (!thread) return;
+  const list = $("message-list");
+  const rows = $("message-rows");
+  const atBottom = nearBottom();
+  const height = list.scrollHeight;
+  const messages = [...thread.messages.values()];
+  const job = state.outbox.get(thread.id);
+  if (job) messages.push(...job.parts.filter(part => !part.saved && !thread.messages.has(part.message.id))
+    .map(part => ({ ...part.message, pending: true, fileName: part.file?.name, failed: part === job.failed })));
+  messages.sort(compareMessages);
 
-    // Action buttons (only when not in select mode)
-    const actionsHtml = !state.selectMode ? `<div class="bubble-actions">
-      <button class="bubble-action-btn reply-action" data-msg-id="${m.id}" title="Reply">↩</button>
-      ${mine ? `<button class="bubble-action-btn delete-action" data-msg-id="${m.id}" title="Delete">🗑</button>` : ""}
-    </div>` : "";
+  const existing = new Map([...rows.children].map(row => [row.dataset.msgId, row]));
+  let next = rows.firstElementChild;
+  let appended = false;
+  for (const [index, message] of messages.entries()) {
+    const previous = messages[index - 1];
+    const row = existing.get(message.id) || document.createElement("article");
+    if (!row.isConnected && !next) appended = true;
+    existing.delete(message.id);
+    updateMessageRow(row, message, previous, thread);
+    if (row !== next) rows.insertBefore(row, next);
+    next = row.nextElementSibling;
+  }
+  for (const row of existing.values()) row.remove();
 
-    return `<div class="message-row ${mine ? "mine" : ""} ${selectableClass} ${selectedClass}" data-msg-id="${m.id}">
-      ${checkHtml}
+  if (thread.ready) status("history-state", messages.length ? "" : "No messages here yet. Say hello!");
+  updateHistoryButton();
+  hide("select-toolbar", !thread.selecting);
+  $("select-mode-btn").setAttribute("aria-pressed", String(thread.selecting));
+  $("select-count").textContent = `${thread.selected.size} selected`;
+  $("delete-selected").disabled = !thread.selected.size;
+
+  if (prepend) list.scrollTop += list.scrollHeight - height;
+  else if (follow || atBottom) scrollToLatest();
+  else if (appended) hide("latest-message", false);
+}
+
+function updateMessageRow(row, message, previous, thread) {
+  const mine = owns(message);
+  const selectable = thread.selecting && mine && !message.pending;
+  const selected = thread.selected.has(message.id);
+  const reply = thread.messages.get(message.reply_to_id);
+  const date = new Date(message.created_at);
+  const day = date.toDateString() !== new Date(previous?.created_at).toDateString()
+    ? dayLabel.format(date) : "";
+  const { note, original } = translationLabels(message);
+  const text = messageText(message);
+  const quote = reply ? (snippet(reply) || "Message").slice(0, 100) : "";
+  const markup = `${day ? `<div class="day-divider">${escapeHtml(day)}</div>` : ""}
+    <div class="message-content">
+      <button type="button" class="select-check${selectable ? "" : " hidden"}" data-action="select" aria-label="Select message" aria-pressed="${selected}">${selected ? "✓" : ""}</button>
       <div class="bubble">
-        ${actionsHtml}
-        ${replyHtml}
-        ${mediaHtml}
-        ${textHtml}
+        ${message.reply_to_id ? (reply ? `<button type="button" class="reply-quote" data-action="jump" data-target="${reply.id}">${escapeHtml(quote)}</button>` : '<div class="reply-quote unavailable">Earlier message</div>') : ""}
+        ${mediaMarkup(message)}
+        ${text ? `<div class="bubble-text" dir="auto">${escapeHtml(text)}</div>` : ""}
         ${note ? `<div class="translation-note">${escapeHtml(note)}</div>` : ""}
-        ${translated ? `<button class="original-toggle" data-original-id="${m.id}">Show original</button><div class="original-text hidden" id="original-${m.id}">${escapeHtml(m.original_text)}</div>` : ""}
-        <div class="translation-note">${time}</div>
-        ${seenHtml}
-        ${sendingHtml}
+        ${original ? `<details class="original"><summary>Original text</summary><div class="original-text" dir="auto">${escapeHtml(original)}</div></details>` : ""}
+        <div class="message-footer"><div class="message-meta"><time datetime="${escapeHtml(message.created_at)}" title="${escapeHtml(fullDateLabel.format(date))}">${timeLabel.format(date)}</time>
+          <span class="message-delivery"></span>
+        </div>
+        ${message.pending ? "" : `<div class="bubble-actions${thread.selecting ? " hidden" : ""}">
+          <button type="button" class="bubble-action-btn" data-action="reply" aria-label="Reply to message" title="Reply">↶</button>
+          ${mine ? '<button type="button" class="bubble-action-btn" data-action="delete" aria-label="Delete message" title="Delete">×</button>' : ""}
+        </div>`}
+        </div>
       </div>
     </div>`;
-  }).join("");
-
-  // Wire events
-  document.querySelectorAll(".original-toggle").forEach(btn => btn.addEventListener("click", () => {
-    const el = $("original-" + btn.dataset.originalId);
-    el.classList.toggle("hidden");
-    btn.textContent = el.classList.contains("hidden") ? "Show original" : "Hide original";
-  }));
-
-  document.querySelectorAll(".reply-action").forEach(btn => btn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const msg = messages.find(m => m.id === btn.dataset.msgId);
-    if (msg) startReply(msg);
-  }));
-
-  document.querySelectorAll(".delete-action").forEach(btn => btn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    deleteMessages([btn.dataset.msgId]);
-  }));
-
-  document.querySelectorAll(".reply-quote[data-jump-to]").forEach(el => el.addEventListener("click", () => {
-    const target = document.querySelector(`.message-row[data-msg-id="${el.dataset.jumpTo}"]`);
-    if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
-  }));
-
-  // Select mode click
-  if (state.selectMode) {
-    document.querySelectorAll(".message-row.selectable").forEach(row => {
-      row.addEventListener("click", () => {
-        const id = row.dataset.msgId;
-        const msg = messages.find(m => m.id === id);
-        if (msg && msg.sender_id !== state.user.id) return; // Can only select own messages
-        if (state.selectedMessages.has(id)) state.selectedMessages.delete(id);
-        else state.selectedMessages.add(id);
-        renderMessages(messages);
-        updateSelectCount();
-      });
-    });
+  row.className = `message-row${mine ? " mine" : ""}${selected ? " selected" : ""}`;
+  row.dataset.msgId = message.id;
+  if (row.renderedMarkup !== markup) {
+    const originalOpen = row.querySelector(".original")?.open;
+    // Keep the actual media node so receipt updates and selection don't restart playback.
+    const media = row.querySelector("video, audio");
+    row.innerHTML = markup;
+    const replacement = row.querySelector("video, audio");
+    if (media && replacement?.src === media.src) replacement.replaceWith(media);
+    if (originalOpen && row.querySelector(".original")) row.querySelector(".original").open = true;
+    row.renderedMarkup = markup;
   }
-
-  // Context menu on right-click
-  document.querySelectorAll(".message-row").forEach(row => {
-    row.addEventListener("contextmenu", (e) => {
-      if (state.selectMode) return;
-      e.preventDefault();
-      const id = row.dataset.msgId;
-      const msg = messages.find(m => m.id === id);
-      if (!msg) return;
-      showContextMenu(e.clientX, e.clientY, msg);
-    });
-  });
-
-  // Smooth scroll to bottom
-  const box = $("message-list");
-  box.scrollTo({ top: box.scrollHeight, behavior: "smooth" });
+  const delivery = row.querySelector(".message-delivery");
+  const label = message.pending ? (message.failed ? "Send failed" : "Sending…") : mine && message.read_at ? "Seen" : "";
+  if (delivery.textContent !== label) delivery.textContent = label;
+  delivery.classList.toggle("failed", Boolean(message.failed));
 }
 
-/* ── Context Menu ──────────────────────────────────────────────────────── */
-let contextMenuMsg = null;
-function showContextMenu(x, y, msg) {
-  contextMenuMsg = msg;
-  const menu = $("context-menu");
-  const mine = msg.sender_id === state.user.id;
-  $("ctx-delete").classList.toggle("hidden", !mine);
-  menu.classList.remove("hidden");
-  menu.style.left = Math.min(x, window.innerWidth - 170) + "px";
-  menu.style.top = Math.min(y, window.innerHeight - 100) + "px";
+function messageAction(event) {
+  const action = event.target.closest("[data-action]");
+  const thread = state.thread;
+  if (!action || !thread) return;
+  const message = thread.messages.get(action.closest("[data-msg-id]").dataset.msgId);
+  if (!message) return;
+  switch (action.dataset.action) {
+    case "reply": setReply(message); break;
+    case "delete": void deleteMessages([message.id]); break;
+    case "jump": {
+      const target = [...$("message-rows").children].find(row => row.dataset.msgId === action.dataset.target);
+      target?.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+      target?.classList.add("highlight");
+      if (target) setTimeout(() => target.classList.remove("highlight"), 1400);
+      break;
+    }
+    case "select":
+      if (thread.selected.has(message.id)) thread.selected.delete(message.id);
+      else thread.selected.add(message.id);
+      renderMessages();
+      [...$("message-rows").children].find(row => row.dataset.msgId === message.id)
+        ?.querySelector('[data-action="select"]').focus({ preventScroll: true });
+      break;
+  }
 }
+
+function setSelection(on) {
+  const thread = state.thread;
+  if (!thread) return;
+  thread.selecting = on;
+  if (!on) thread.selected.clear();
+  renderMessages();
+}
+
+async function deleteMessages(ids) {
+  const thread = state.thread;
+  if (!ids.length || !thread || thread.deleting) return;
+  if (!window.confirm(ids.length === 1 ? "Delete this message for everyone?" : `Delete ${ids.length} messages for everyone?`)) return;
+  thread.deleting = true;
+  try {
+    const { data, error } = await state.client.from("messages").delete().eq("conversation_id", thread.id).in("id", ids).select("id");
+    if (error) throw error;
+    if (state.thread === thread) {
+      for (const { id } of data) removeMessage(thread, id);
+      setSelection(false);
+    }
+    scheduleInbox();
+  } catch (error) {
+    if (state.thread === thread) status("send-status", `Could not delete messages. ${errorMessage(error)}`, true);
+  } finally {
+    thread.deleting = false;
+  }
+}
+
+let contextMessage = null;
 
 function hideContextMenu() {
-  $("context-menu").classList.add("hidden");
-  contextMenuMsg = null;
+  contextMessage = null;
+  hide("context-menu");
 }
 
-/* ── Reply ─────────────────────────────────────────────────────────────── */
-function startReply(msg) {
-  state.replyingTo = msg;
-  const mine = msg.sender_id === state.user.id;
-  const text = mine ? msg.original_text : (msg.translated_text || msg.original_text);
-  $("reply-preview-text").textContent = text || (msg.media_url ? "Media" : "Message");
-  $("reply-preview-bar").classList.remove("hidden");
-  $("message-input").focus();
+function showContextMenu(event) {
+  const thread = state.thread;
+  const row = event.target.closest("[data-msg-id]");
+  const message = thread?.messages.get(row?.dataset.msgId);
+  if (!message || thread.selecting || event.target.closest("a, video, audio, button, summary")) return;
+  event.preventDefault();
+  contextMessage = message;
+  hide("ctx-delete", !owns(message));
+  const menu = $("context-menu");
+  hide("context-menu", false);
+  menu.style.left = `${Math.max(4, Math.min(event.clientX, innerWidth - menu.offsetWidth - 4))}px`;
+  menu.style.top = `${Math.max(4, Math.min(event.clientY, innerHeight - menu.offsetHeight - 4))}px`;
 }
 
-function cancelReply() {
-  state.replyingTo = null;
-  $("reply-preview-bar").classList.add("hidden");
+function currentDraft() {
+  const id = state.thread.id;
+  if (!state.drafts.has(id)) state.drafts.set(id, { text: "", reply: null, files: [] });
+  return state.drafts.get(id);
 }
 
-/* ── Multi-select ──────────────────────────────────────────────────────── */
-function enterSelectMode() {
-  state.selectMode = true;
-  state.selectedMessages.clear();
-  $("select-toolbar").classList.remove("hidden");
-  updateSelectCount();
-  renderMessages(state.currentMessages);
+function renderReply() {
+  const reply = state.thread && currentDraft().reply;
+  hide("reply-preview-bar", !reply);
+  $("reply-preview-text").textContent = reply ? snippet(reply) || "Message" : "";
 }
 
-function exitSelectMode() {
-  state.selectMode = false;
-  state.selectedMessages.clear();
-  $("select-toolbar").classList.add("hidden");
-  if (state.currentMessages.length) renderMessages(state.currentMessages);
+function setReply(message) {
+  const draft = currentDraft();
+  draft.reply = message;
+  renderReply();
+  if (message) $("message-input").focus();
 }
 
-function updateSelectCount() {
-  $("select-count").textContent = `${state.selectedMessages.size} selected`;
+function renderAttachments() {
+  const files = currentDraft().files;
+  hide("attachment-list", !files.length);
+  $("attachment-list").innerHTML = files.map((file, index) => `
+    <div class="attachment-chip"><span>${escapeHtml(file.name)}</span><button type="button" data-index="${index}" aria-label="Remove ${escapeHtml(file.name)}">×</button></div>`
+  ).join("");
 }
 
-/* ── Delete Messages ───────────────────────────────────────────────────── */
-async function deleteMessages(ids) {
-  if (!ids.length) return;
-  try {
-    const { error } = await state.supabase.from("messages").delete().in("id", ids);
-    if (error) throw error;
-    // Remove from local state immediately
-    state.currentMessages = state.currentMessages.filter(m => !ids.includes(m.id));
-    renderMessages(state.currentMessages);
-    await loadConversations();
-  } catch (err) {
-    $("send-status").textContent = friendlyError(err);
+function updateComposerButtons() {
+  const { text, files } = currentDraft();
+  const job = state.outbox.get(state.thread.id);
+  $("send-message").disabled = Boolean(job) || (!text.trim() && !files.length);
+  hide("failed-send", !job?.failed);
+}
+
+function renderComposer() {
+  $("message-input").value = currentDraft().text;
+  clearCorrection();
+  hide("emoji-picker");
+  $("emoji-btn").setAttribute("aria-expanded", "false");
+  status("send-status", state.outbox.get(state.thread.id)?.notice || "", Boolean(state.outbox.get(state.thread.id)?.failed));
+  renderReply();
+  renderAttachments();
+  updateComposerButtons();
+  autoResize();
+}
+
+function stageFiles(event) {
+  if (!state.thread) return;
+  const draft = currentDraft();
+  const rejected = [];
+  for (const file of event.target.files) {
+    if (!/^(image|video|audio)\//.test(file.type) || !file.size || file.size > MAX_MEDIA_BYTES) rejected.push(file.name);
+    else draft.files.push(file);
   }
+  event.target.value = "";
+  status("send-status", rejected.length ? `Could not attach ${rejected.join(", ")}. Choose photos, video, or audio up to 25 MB each.` : "", Boolean(rejected.length));
+  renderAttachments();
+  updateComposerButtons();
 }
 
-async function deleteSelectedMessages() {
-  const ids = [...state.selectedMessages];
-  exitSelectMode();
-  await deleteMessages(ids);
+function autoResize() {
+  const input = $("message-input");
+  input.style.height = "auto";
+  input.style.height = `${Math.min(input.scrollHeight, 132)}px`;
 }
 
-/* ── Read Receipts ─────────────────────────────────────────────────────── */
-async function markMessagesAsRead() {
-  if (!state.activeConversation) return;
-  try {
-    await state.supabase.from("messages")
-      .update({ read_at: new Date().toISOString() })
-      .eq("conversation_id", state.activeConversation.id)
-      .neq("sender_id", state.user.id)
-      .is("read_at", null);
-  } catch (err) {
-    console.error("Failed to mark messages as read:", err);
-  }
+function correctionEnabled() {
+  return preference(`lc-writing-assistance:${state.account?.id}`) === "true";
 }
 
-/* ── Realtime ──────────────────────────────────────────────────────────── */
-let _realtimeDebounce = null;
-function subscribeToMessages() {
-  if (state.realtimeChannel) {
-    state.supabase.removeChannel(state.realtimeChannel);
-    state.realtimeChannel = null;
-  }
-  const convId = state.activeConversation.id;
-  state.realtimeChannel = state.supabase.channel(`messages-${convId}`)
-    .on("postgres_changes", { event: "*", schema: "public", table: "messages", filter: `conversation_id=eq.${convId}` }, (payload) => {
-      // Debounce rapid-fire events (e.g. send + realtime overlap)
-      clearTimeout(_realtimeDebounce);
-      _realtimeDebounce = setTimeout(async () => {
-        try {
-          if (!state.activeConversation || state.activeConversation.id !== convId) return;
-          if (payload.eventType === "INSERT" || payload.eventType === "DELETE") {
-            await loadMessages();
-            await loadConversations();
-            if (payload.eventType === "INSERT" && payload.new?.sender_id !== state.user.id) {
-              await markMessagesAsRead();
-            }
-          }
-          if (payload.eventType === "UPDATE") {
-            await loadMessages();
-          }
-        } catch (err) {
-          console.error("Realtime handler error:", err);
-        }
-      }, 300);
-    })
-    .subscribe();
+function clearCorrection() {
+  state.correctionVersion++;
+  clearTimeout(state.correctionTimer);
+  hide("correction-bar");
+  $("correction-text").textContent = "";
 }
 
-/* ── Translate ─────────────────────────────────────────────────────────── */
-async function translate(text, targetLanguage) {
-  const { data, error } = await state.supabase.functions.invoke("translate", {
-    body: { text, targetLanguage, sourceLanguage: state.profile.language }
+async function languageRequest(text, sourceLanguage, targetLanguage, mode) {
+  const { data, error } = await state.client.functions.invoke("translate", {
+    body: { text, sourceLanguage, targetLanguage, mode },
   });
   if (error) throw error;
-  if (!data?.translation) throw new Error("Translation service returned no text.");
-  return data.translation;
+  return data;
 }
 
-/* ── Text Correction ───────────────────────────────────────────────────── */
-async function requestCorrection(text) {
-  try {
-    const { data, error } = await state.supabase.functions.invoke("translate", {
-      body: { text, sourceLanguage: state.profile.language, targetLanguage: state.profile.language, mode: "correct" }
-    });
-    if (error) throw error;
-    if (data?.corrected && data.changed) {
+function onComposerInput(suggest = true) {
+  if (!state.thread) return;
+  const draft = currentDraft();
+  draft.text = $("message-input").value;
+  autoResize();
+  updateComposerButtons();
+  clearCorrection();
+  const text = draft.text.trim();
+  if (!suggest || !correctionEnabled() || text.length < 5) return;
+  const version = state.correctionVersion;
+  const { language } = state.account.profile;
+  state.correctionTimer = setTimeout(async () => {
+    try {
+      const data = await languageRequest(text, language, language, "correct");
+      if (state.correctionVersion !== version || draft.text.trim() !== text) return;
+      if (!data?.changed || typeof data.corrected !== "string" || data.corrected.length > MAX_TEXT) return;
       $("correction-text").textContent = data.corrected;
-      $("correction-bar").classList.remove("hidden");
+      hide("correction-bar", false);
+    } catch {
+      // Suggestions are optional, so the composer stays usable if the service is offline.
     }
-  } catch (err) {
-    console.error("Correction failed:", err);
-  }
-}
-
-function onMessageInputForCorrection() {
-  clearTimeout(state.correctionTimer);
-  $("correction-bar").classList.add("hidden");
-  const text = $("message-input").value.trim();
-  if (!text || text.length < 5) return;
-  if (text === state.lastCorrectionText) return;
-  state.correctionTimer = setTimeout(() => {
-    state.lastCorrectionText = text;
-    requestCorrection(text);
   }, CORRECTION_DEBOUNCE_MS);
 }
 
-function acceptCorrection() {
-  const corrected = $("correction-text").textContent;
-  if (corrected) {
-    $("message-input").value = corrected;
-    autoResize();
-  }
-  $("correction-bar").classList.add("hidden");
-}
-
-function dismissCorrection() {
-  $("correction-bar").classList.add("hidden");
-}
-
-/* ── Send Message (optimistic) ─────────────────────────────────────────── */
-async function sendMessage() {
-  if (!state.activeConversation || !state.activeFriend) return;
-  const text = $("message-input").value.trim();
-  if (!text) return;
-  const btn = $("send-message");
-  btn.disabled = true;
-  $("send-status").textContent = "";
-  clearTimeout(state.correctionTimer);
-  $("correction-bar").classList.add("hidden");
-
-  // Optimistic render
-  const optimisticId = `optimistic-${Date.now()}`;
-  const optimisticMsg = {
-    id: optimisticId,
-    sender_id: state.user.id,
-    message_type: "text",
-    original_text: text,
-    translated_text: text,
-    created_at: new Date().toISOString(),
-    reply_to_id: state.replyingTo?.id || null,
-    read_at: null,
-    _optimistic: true
-  };
-  state.currentMessages.push(optimisticMsg);
-  renderMessages(state.currentMessages);
-  $("message-input").value = "";
-  autoResize();
-
-  const replyToId = state.replyingTo?.id || null;
-  cancelReply();
-
-  try {
-    let translatedText = text;
-    if (state.profile.language !== state.activeFriend.language) {
-      translatedText = await translate(text, state.activeFriend.language);
-    }
-    const { error } = await state.supabase.from("messages").insert({
-      conversation_id: state.activeConversation.id,
-      sender_id: state.user.id,
-      message_type: "text",
-      original_text: text,
-      original_language: state.profile.language,
-      translated_text: translatedText,
-      target_language: state.activeFriend.language,
-      reply_to_id: replyToId
-    });
-    if (error) throw error;
-    // Remove optimistic — realtime subscription will load the real message
-    state.currentMessages = state.currentMessages.filter(m => m.id !== optimisticId);
-    // Still load once to avoid delay if realtime is slow
-    await loadMessages();
-    loadConversations(); // Fire-and-forget for sidebar update
-  } catch (err) {
-    // Remove optimistic on failure
-    state.currentMessages = state.currentMessages.filter(m => m.id !== optimisticId);
-    renderMessages(state.currentMessages);
-    $("send-status").textContent = friendlyError(err);
-  } finally {
-    btn.disabled = false;
-    $("message-input").focus();
-  }
-}
-
-/* ── Send Media ────────────────────────────────────────────────────────── */
-async function sendMedia(file) {
-  if (!state.activeConversation || !state.activeFriend || !file) return;
-  const isImage = file.type.startsWith("image/");
-  const isVideo = file.type.startsWith("video/");
-  const isAudio = file.type.startsWith("audio/");
-  $("send-status").textContent = "";
-  if (!isImage && !isVideo && !isAudio) {
-    $("send-status").textContent = "Only image, video, or audio files can be shared.";
+function queueSend(event) {
+  event.preventDefault();
+  const thread = state.thread;
+  const account = state.account;
+  if (!thread || state.outbox.has(thread.id)) return;
+  const draft = currentDraft();
+  const text = draft.text.trim();
+  if (!text && !draft.files.length) return;
+  if (text.length > MAX_TEXT) {
+    status("send-status", "Keep messages under 3,000 characters.", true);
     return;
   }
-  if (file.size > MAX_MEDIA_BYTES) {
-    $("send-status").textContent = "That file is larger than 25 MB.";
-    return;
-  }
-  const attachBtn = $("attach-btn");
-  attachBtn.disabled = true;
-  $("send-message").disabled = true;
-  $("send-status").textContent = `Uploading ${file.name}...`;
+  const { language } = account.profile;
+  const target = thread.friend.language || language;
+  const files = draft.files.length ? draft.files : [null];
+  const parts = files.map((file, index) => ({
+    file,
+    message: {
+      id: crypto.randomUUID(),
+      conversation_id: thread.id,
+      sender_id: account.id,
+      created_at: new Date().toISOString(),
+      message_type: file ? file.type.split("/")[0] : "text",
+      original_text: index === 0 ? text || null : null,
+      original_language: language,
+      target_language: target,
+      reply_to_id: index === 0 ? draft.reply?.id || null : null,
+    },
+  }));
+  // The job owns a snapshot. Later drafts, settings changes and navigation
+  // cannot change what is sent or which conversation receives it.
+  const job = { account, chatId: thread.id, parts, failed: null, notice: "", untranslated: false, sending: false };
+  state.outbox.set(thread.id, job);
+  state.drafts.delete(thread.id);
+  renderComposer();
+  renderMessages({ follow: true });
+  void sendJob(job);
+}
+
+async function sendJob(job) {
+  if (!job || job.sending || state.account !== job.account) return;
+  job.sending = true;
+  job.failed = null;
+  updateOutbox(job, "Sending…");
+  let part;
   try {
-    const ext = (file.name.split(".").pop() || (isVideo ? "mp4" : isAudio ? "mp3" : "jpg")).toLowerCase();
-    const path = `${state.activeConversation.id}/${state.user.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
-    const { error: uploadError } = await state.supabase.storage.from(MEDIA_BUCKET).upload(path, file, { contentType: file.type, upsert: false });
-    if (uploadError) throw uploadError;
-    const { data: pub } = state.supabase.storage.from(MEDIA_BUCKET).getPublicUrl(path);
-
-    const caption = $("message-input").value.trim();
-    let translatedCaption = caption || null;
-    if (caption && state.profile.language !== state.activeFriend.language) {
-      $("send-status").textContent = "Translating caption...";
-      translatedCaption = await translate(caption, state.activeFriend.language);
+    for (part of job.parts) {
+      if (part.saved) continue;
+      if (state.account !== job.account) return;
+      const message = await saveMessagePart(job, part);
+      part.saved = true;
+      if (state.account !== job.account) return;
+      if (state.thread?.id === job.chatId) {
+        updateMessage(state.thread, message);
+        renderMessages();
+      }
     }
-
-    const msgType = isVideo ? "video" : isAudio ? "audio" : "image";
-    const { error } = await state.supabase.from("messages").insert({
-      conversation_id: state.activeConversation.id,
-      sender_id: state.user.id,
-      message_type: msgType,
-      original_text: caption || null,
-      original_language: state.profile.language,
-      translated_text: translatedCaption,
-      target_language: state.activeFriend.language,
-      media_url: pub.publicUrl,
-      media_mime_type: file.type,
-      reply_to_id: state.replyingTo?.id || null
-    });
-    if (error) throw error;
-
-    $("message-input").value = "";
-    autoResize();
-    $("send-status").textContent = "";
-    cancelReply();
-    await loadMessages();
-    await loadConversations();
-  } catch (err) {
-    $("send-status").textContent = friendlyError(err);
+    state.outbox.delete(job.chatId);
+    updateOutbox(job, job.untranslated ? "Sent in the original language. Translation was unavailable." : "");
+    scheduleInbox();
+  } catch (error) {
+    if (state.account !== job.account) return;
+    job.failed = part;
+    const isMissingReply = error.code === "23514" && error.message?.startsWith("The message you are replying to");
+    if (isMissingReply) part.message.reply_to_id = null;
+    const detail = isMissingReply ? "The original message was deleted. Retry to send without a reply." : errorMessage(error);
+    updateOutbox(job, `Send failed. ${detail}`, true);
   } finally {
-    attachBtn.disabled = false;
-    $("send-message").disabled = false;
-    $("media-input").value = "";
+    job.sending = false;
   }
 }
 
-async function sendMultipleMedia(files) {
-  for (const file of files) {
-    await sendMedia(file);
-  }
+function updateOutbox(job, notice, isError = false) {
+  job.notice = notice;
+  if (state.account !== job.account || state.thread?.id !== job.chatId) return;
+  status("send-status", notice, isError);
+  updateComposerButtons();
+  renderMessages();
 }
 
-/* ── Settings ──────────────────────────────────────────────────────────── */
+async function saveMessagePart(job, part) {
+  const { file, message } = part;
+  const { original_text: text, original_language: source, target_language: target } = message;
+  if (!part.prepared) {
+    message.translated_text = source === target ? text : null;
+    if (text && source !== target) {
+      try {
+        const data = await languageRequest(text, source, target, "translate");
+        if (typeof data?.translation !== "string" || !data.translation.trim()) throw new Error("Empty translation");
+        message.translated_text = data.translation;
+      } catch {
+        job.untranslated = true;
+      }
+    }
+    part.prepared = true;
+  }
+  if (state.account !== job.account) throw new Error("Session ended.");
+  if (file && !message.media_url) {
+    updateOutbox(job, `Uploading ${file.name}…`);
+    const path = `${job.chatId}/${job.account.id}-${message.id}.${extension(file)}`;
+    const bucket = state.client.storage.from(MEDIA_BUCKET);
+    const { error } = await bucket.upload(path, file, { contentType: file.type });
+    if (error && String(error.statusCode) !== "409" && error.error !== "Duplicate") throw error;
+    message.media_url = bucket.getPublicUrl(path).data.publicUrl;
+    message.media_mime_type = file.type;
+  }
+  if (state.account !== job.account) throw new Error("Session ended.");
+  // The server provides the final timestamp. A retry uses the same ID if
+  // an earlier insert succeeded but the response was lost.
+  const { created_at, ...payload } = message;
+  if (part.attempted) {
+    const { data, error } = await state.client.from("messages").select("*").eq("id", message.id).maybeSingle();
+    if (error) throw error;
+    if (data) return data;
+    if (state.account !== job.account) throw new Error("Session ended.");
+  }
+  part.attempted = true;
+  const { data, error } = await state.client.from("messages").insert(payload).select().single();
+  if (error) throw error;
+  return data;
+}
+
+function discardSend() {
+  const job = state.outbox.get(state.thread?.id);
+  if (!job?.failed || job.sending) return;
+  state.outbox.delete(job.chatId);
+  updateOutbox(job, "");
+}
+
 function openSettings() {
-  if (!state.profile) return;
-  $("settings-name").value = state.profile.full_name || "";
-  $("settings-username").value = state.profile.username || "";
-  $("settings-language").value = state.profile.language || "en";
-  $("settings-error").classList.add("hidden");
-  $("settings-success").classList.add("hidden");
-
-  const photoUrl = state.profile.profile_photo_url || state.profile.avatar_url;
-  const preview = $("settings-photo-preview");
-  if (photoUrl) preview.innerHTML = `<img src="${escapeHtml(photoUrl)}" alt="avatar" />`;
-  else preview.textContent = initials(state.profile.full_name, state.profile.email);
-
-  const theme = document.documentElement.getAttribute("data-theme") || "light";
-  $("theme-toggle").classList.toggle("active", theme === "dark");
-
-  $("settings-modal").classList.remove("hidden");
+  const { profile } = state.account;
+  $("settings-name").value = profile.full_name || "";
+  $("settings-username").value = profile.username;
+  $("settings-language").value = profile.language;
+  $("settings-photo-input").value = "";
+  $("settings-photo-preview").innerHTML = avatar(profile);
+  $("writing-assistance").checked = correctionEnabled();
+  status("settings-result");
+  $("settings-modal").showModal();
 }
 
-function closeSettings() {
-  $("settings-modal").classList.add("hidden");
-}
-
-async function saveSettings() {
-  $("settings-error").classList.add("hidden");
-  $("settings-success").classList.add("hidden");
-  $("settings-save").disabled = true;
+async function saveSettings(event) {
+  event.preventDefault();
+  const account = state.account;
+  const button = $("settings-save");
+  if (!account || button.disabled) return;
+  button.disabled = true;
+  status("settings-result");
   try {
-    const username = slugifyUsername($("settings-username").value);
-    const formatError = validateUsernameFormat(username);
-    if (formatError) throw new Error(formatError);
-
-    const updateData = {
-      full_name: $("settings-name").value.trim() || state.profile.full_name,
+    const username = slug($("settings-username").value);
+    if (username.length < 3) throw new Error("Use 3–20 letters, numbers, or underscores for your username.");
+    const profile = {
       username,
-      language: $("settings-language").value
+      email: account.user.email.toLowerCase(),
+      full_name: $("settings-name").value.trim() || account.profile.full_name,
+      language: $("settings-language").value,
     };
-
-    // Check if photo was changed
-    const photoInput = $("settings-photo-input");
-    if (photoInput.files?.[0]) {
-      const photoUrl = await uploadProfilePhoto(photoInput.files[0]);
-      updateData.profile_photo_url = photoUrl;
-    }
-
-    const { data, error } = await state.supabase.from("profiles")
-      .update(updateData).eq("id", state.user.id).select().single();
-    if (error) {
-      if (error.code === "23505") throw new Error("That username is already taken.");
-      throw error;
-    }
-    state.profile = data;
-    $("my-language-label").textContent = `${languageName(data.language)} · @${data.username}`;
-    $("settings-success").textContent = "Settings saved!";
-    $("settings-success").classList.remove("hidden");
-
-    // Update photo preview
-    const photoUrl = data.profile_photo_url || data.avatar_url;
-    const preview = $("settings-photo-preview");
-    if (photoUrl) preview.innerHTML = `<img src="${escapeHtml(photoUrl)}" alt="avatar" />`;
-
-    // Refresh conversation list to show updated name/photo
-    await loadConversations();
-    if (state.activeConversation) {
-      $("chat-title").textContent = displayHandle(state.activeFriend);
-    }
-
-    setTimeout(() => closeSettings(), 1200);
-  } catch (err) {
-    $("settings-error").textContent = friendlyError(err);
-    $("settings-error").classList.remove("hidden");
+    const writing = $("writing-assistance").checked;
+    const file = $("settings-photo-input").files[0];
+    if (file) profile.profile_photo_url = await uploadPhoto(file, account);
+    if (state.account !== account) return;
+    const { data, error } = await state.client.from("profiles").update(profile).eq("id", account.id).select().single();
+    if (error) throw error;
+    if (state.account !== account) return;
+    account.profile = data;
+    preference(`lc-writing-assistance:${account.id}`, String(writing));
+    clearCorrection();
+    $("settings-photo-input").value = "";
+    clearPhotoPreview("settings-photo-preview");
+    $("settings-photo-preview").innerHTML = avatar(data);
+    updateAccountLabel();
+    renderInbox();
+    renderMessages();
+    status("settings-result", "Changes saved.");
+  } catch (error) {
+    if (state.account === account) status("settings-result", error.code === "23505" ? "That username is already taken." : errorMessage(error), true);
   } finally {
-    $("settings-save").disabled = false;
+    button.disabled = false;
   }
 }
 
-/* ── Emoji Picker ──────────────────────────────────────────────────────── */
-function renderEmojiPicker() {
-  const picker = $("emoji-picker");
-  picker.innerHTML = EMOJIS.map(emoji => `<button type="button" class="emoji-item">${emoji}</button>`).join("");
-  picker.querySelectorAll(".emoji-item").forEach(btn => {
-    btn.addEventListener("click", () => {
-      const input = $("message-input");
-      const start = input.selectionStart;
-      const end = input.selectionEnd;
-      input.value = input.value.slice(0, start) + btn.textContent + input.value.slice(end);
-      input.focus();
-      const newPosition = start + btn.textContent.length;
-      input.setSelectionRange(newPosition, newPosition);
-      autoResize();
-    });
-  });
+function setEmojiPicker(open) {
+  hide("emoji-picker", !open);
+  $("emoji-btn").setAttribute("aria-expanded", String(open));
 }
 
-function toggleEmojiPicker() {
-  $("emoji-picker").classList.toggle("hidden");
+function insertEmoji(event) {
+  const button = event.target.closest("button");
+  if (!button) return;
+  const input = $("message-input");
+  const emoji = button.textContent;
+  if (input.value.length - (input.selectionEnd - input.selectionStart) + emoji.length > MAX_TEXT) return;
+  input.setRangeText(emoji, input.selectionStart, input.selectionEnd, "end");
+  input.focus();
+  setEmojiPicker(false);
+  onComposerInput();
 }
 
-/* ── Auto resize ───────────────────────────────────────────────────────── */
-function autoResize() {
-  const el = $("message-input");
-  el.style.height = "auto";
-  el.style.height = Math.min(el.scrollHeight, 140) + "px";
+function refreshChat() {
+  if (!state.account?.profile) return;
+  void loadInbox();
+  if (state.thread) void loadLatest(state.thread);
 }
 
-/* ── Wire Events ───────────────────────────────────────────────────────── */
 function wireEvents() {
-  // Auth
-  $("google-sign-in").addEventListener("click", signIn);
-  $("save-profile").addEventListener("click", saveProfile);
-  $("setup-sign-out").addEventListener("click", signOut);
-  $("username-input").addEventListener("input", onUsernameInput);
-  $("sign-out").addEventListener("click", signOut);
-
-  // Setup photo
-  $("setup-upload-photo-btn").addEventListener("click", () => $("setup-photo-input").click());
-  $("setup-photo-input").addEventListener("change", (e) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      state.pendingSetupPhoto = file;
-      const url = URL.createObjectURL(file);
-      $("setup-photo-preview").innerHTML = `<img src="${url}" alt="avatar" />`;
-    }
+  const on = (id, event, action) => $(id).addEventListener(event, action);
+  on("google-sign-in", "click", signIn);
+  on("setup-form", "submit", saveProfile);
+  on("setup-sign-out", "click", signOut);
+  on("sign-out", "click", signOut);
+  on("username-input", "input", checkUsername);
+  on("start-chat-form", "submit", startChat);
+  on("conversation-list", "click", event => {
+    const chat = state.inbox.find(item => item.id === event.target.closest("[data-chat-id]")?.dataset.chatId);
+    if (chat) openThread(chat);
+    if (chat && matchMedia("(max-width: 720px)").matches) $("chat-title").focus();
   });
+  on("back-to-inbox", "click", () => showInbox());
+  on("refresh-inbox", "click", refreshChat);
+  on("refresh-chat", "click", refreshChat);
+  on("older-messages", "click", loadOlder);
+  on("latest-message", "click", scrollToLatest);
+  on("message-list", "scroll", () => {
+    if (!nearBottom()) return;
+    hide("latest-message");
+    markRead();
+  });
+  on("message-rows", "click", messageAction);
+  on("message-rows", "contextmenu", showContextMenu);
+  on("ctx-reply", "click", () => { if (contextMessage) setReply(contextMessage); });
+  on("ctx-delete", "click", () => { if (contextMessage) void deleteMessages([contextMessage.id]); });
+  on("select-mode-btn", "click", () => setSelection(!state.thread?.selecting));
+  on("cancel-select", "click", () => setSelection(false));
+  on("delete-selected", "click", () => void deleteMessages([...state.thread.selected]));
 
-  // Chat
-  $("start-chat").addEventListener("click", startChat);
-  $("friend-handle").addEventListener("keydown", e => { if (e.key === "Enter") startChat(); });
-  $("send-message").addEventListener("click", sendMessage);
-  $("attach-btn").addEventListener("click", () => $("media-input").click());
-  renderEmojiPicker();
-
-  $("emoji-btn").addEventListener("click", (e) => { e.stopPropagation(); toggleEmojiPicker(); });
-  document.addEventListener("click", (e) => {
-    const wrapper = document.querySelector(".emoji-wrapper");
-    if (wrapper && !wrapper.contains(e.target)) $("emoji-picker").classList.add("hidden");
+  on("composer", "submit", queueSend);
+  on("retry-send", "click", () => void sendJob(state.outbox.get(state.thread?.id)));
+  on("discard-send", "click", discardSend);
+  on("message-input", "input", event => onComposerInput(!event.isComposing));
+  on("message-input", "compositionend", () => onComposerInput());
+  on("message-input", "keydown", event => {
+    if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    $("composer").requestSubmit();
+  });
+  on("attach-btn", "click", () => $("media-input").click());
+  on("media-input", "change", stageFiles);
+  on("attachment-list", "click", event => {
+    const button = event.target.closest("[data-index]");
+    if (!button) return;
+    currentDraft().files.splice(Number(button.dataset.index), 1);
+    renderAttachments();
+    updateComposerButtons();
+  });
+  on("reply-preview-close", "click", () => setReply(null));
+  on("accept-correction", "click", () => {
+    if ($("correction-bar").classList.contains("hidden")) return;
+    $("message-input").value = $("correction-text").textContent;
+    onComposerInput(false);
+    $("message-input").focus();
+  });
+  on("dismiss-correction", "click", clearCorrection);
+  on("emoji-btn", "click", () => setEmojiPicker($("emoji-picker").classList.contains("hidden")));
+  on("emoji-picker", "click", insertEmoji);
+  document.addEventListener("click", event => {
+    if (!event.target.closest(".emoji-wrapper")) setEmojiPicker(false);
     hideContextMenu();
   });
-
-  // Multi-file upload
-  $("media-input").addEventListener("change", (e) => {
-    const files = e.target.files;
-    if (files?.length) sendMultipleMedia([...files]);
-  });
-
-  $("refresh-chat").addEventListener("click", async () => {
-    try { await loadConversations(); if (state.activeConversation) await loadMessages(); }
-    catch (err) { console.error("Refresh error:", err); }
-  });
-  $("message-input").addEventListener("input", () => { autoResize(); onMessageInputForCorrection(); });
-  $("message-input").addEventListener("keydown", e => {
-    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(); }
-  });
-
-  // Reply
-  $("reply-preview-close").addEventListener("click", cancelReply);
-
-  // Correction
-  $("accept-correction").addEventListener("click", acceptCorrection);
-  $("dismiss-correction").addEventListener("click", dismissCorrection);
-
-  // Multi-select
-  $("select-mode-btn").addEventListener("click", () => {
-    if (state.selectMode) exitSelectMode();
-    else enterSelectMode();
-  });
-  $("cancel-select").addEventListener("click", exitSelectMode);
-  $("delete-selected").addEventListener("click", deleteSelectedMessages);
-
-  // Context menu actions
-  $("ctx-reply").addEventListener("click", () => {
-    if (contextMenuMsg) startReply(contextMenuMsg);
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape") return;
+    if (!$("emoji-picker").classList.contains("hidden")) $("emoji-btn").focus();
+    setEmojiPicker(false);
     hideContextMenu();
   });
-  $("ctx-delete").addEventListener("click", () => {
-    if (contextMenuMsg) deleteMessages([contextMenuMsg.id]);
-    hideContextMenu();
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshChat();
   });
+  window.addEventListener("online", refreshChat);
+  on("settings-btn", "click", openSettings);
+  on("settings-close", "click", () => $("settings-modal").close());
+  on("settings-modal", "close", () => clearPhotoPreview("settings-photo-preview"));
+  on("settings-form", "submit", saveSettings);
+  on("theme-toggle", "click", () => {
+    const dark = document.documentElement.dataset.theme !== "dark";
+    setTheme(dark);
+    preference("lc-theme", dark ? "dark" : "light");
+  });
+  for (const [prefix, result] of [["setup", "setup-error"], ["settings", "settings-result"]]) {
+    on(`${prefix}-upload-photo-btn`, "click", () => $(`${prefix}-photo-input`).click());
+    on(`${prefix}-photo-input`, "change", () => previewPhoto(prefix, result));
+  }
+}
 
-  // Settings
-  $("settings-btn").addEventListener("click", openSettings);
-  $("settings-close").addEventListener("click", closeSettings);
-  $("settings-save").addEventListener("click", saveSettings);
-  $("settings-modal").addEventListener("click", (e) => { if (e.target === $("settings-modal")) closeSettings(); });
-  $("theme-toggle").addEventListener("click", toggleTheme);
-  $("settings-upload-photo-btn").addEventListener("click", () => $("settings-photo-input").click());
-  $("settings-photo-input").addEventListener("change", (e) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      const url = URL.createObjectURL(file);
-      $("settings-photo-preview").innerHTML = `<img src="${url}" alt="avatar" />`;
+async function init() {
+  setTheme(preference("lc-theme") === "dark");
+  for (const id of ["language-select", "settings-language"]) {
+    $(id).replaceChildren(...LANGUAGES.map(([code, label]) => new Option(label, code)));
+  }
+  $("emoji-picker").replaceChildren(...[...new Set(EMOJIS)].map(emoji => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = emoji;
+    return button;
+  }));
+  wireEvents();
+  if (SUPABASE_URL.startsWith("YOUR_") || SUPABASE_ANON_KEY.startsWith("YOUR_")) {
+    status("auth-error", "Add your Supabase URL and publishable key in app.js to sign in.", true);
+    return;
+  }
+  if (!window.supabase) {
+    status("auth-error", "Could not connect to LinguaChat. Check your connection and reload.", true);
+    return;
+  }
+  const authParams = new URLSearchParams(location.hash.slice(1));
+  if (authParams.has("error")) status("auth-error", "Google sign-in could not finish. Please try again.", true);
+  state.client = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  state.client.auth.onAuthStateChange((event, session) => {
+    // Defer database requests until Supabase releases its auth lock.
+    if (["INITIAL_SESSION", "SIGNED_IN", "SIGNED_OUT"].includes(event)) {
+      setTimeout(() => void syncSession(session), 0);
     }
   });
 }
 
-/* ── Bootstrap ─────────────────────────────────────────────────────────── */
-init().catch(err => {
-  console.error(err);
-  $("auth-error").textContent = friendlyError(err);
-  $("auth-error").classList.remove("hidden");
-});
+init().catch(error => status("auth-error", errorMessage(error), true));
