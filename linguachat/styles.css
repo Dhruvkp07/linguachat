@@ -156,7 +156,7 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 .connection-state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #a77528; }
 .connection-state[data-state=live]::before { background: var(--focus); }
 
-.main-panel { display: flex; background: var(--canvas); }
+.main-panel { display: flex; overflow: clip; background: var(--canvas); }
 .empty-chat { margin: auto; text-align: center; padding: 26px; max-width: 360px; }
 .empty-chat .brand-icon { margin: 0 auto 16px; }
 .empty-chat h2 { font-size: 1.45rem; }
@@ -235,6 +235,17 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
   width: min(285px, calc(100vw - 22px)); max-height: min(218px, 40dvh); overflow: auto;
   display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; padding: 7px;
   border: 1px solid var(--line); border-radius: 11px; background: var(--surface); box-shadow: var(--shadow);
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(8px) scale(.96);
+  transform-origin: bottom left;
+}
+#emoji-btn[aria-expanded=true] + .emoji-picker {
+  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
+  transform: none;
 }
 .emoji-picker button { background: transparent; border: 0; border-radius: 5px; padding: 4px 0; font-size: 1.2rem; }
 .emoji-picker button:hover { background: var(--tint); }
@@ -280,3 +291,40 @@ dialog::backdrop { background: #122b25a6; }
 }
 
 .connection-notice { padding: 7px 14px; background: var(--surface-muted); color: var(--muted); font-size: .8rem; border-bottom: 1px solid var(--line); }
+
+@media (prefers-reduced-motion: no-preference) {
+  :root { --ease-out: cubic-bezier(.2, .75, .25, 1); }
+
+  .primary-button, .secondary-button, .text-button, .icon-button,
+  .bubble-action-btn, .emoji-picker button, .conversation-item {
+    transition: background-color 140ms ease-out, scale 160ms var(--ease-out);
+  }
+  .primary-button:active:enabled, .secondary-button:active:enabled,
+  .text-button:active:enabled, .icon-button:active:enabled,
+  .bubble-action-btn:active, .emoji-picker button:active, .conversation-item:active {
+    scale: .96;
+    transition-duration: 85ms;
+  }
+
+  .emoji-picker {
+    transition: opacity 140ms ease, transform 180ms var(--ease-out), visibility 180ms;
+  }
+  #emoji-btn[aria-expanded=true] + .emoji-picker {
+    transition-duration: 170ms, 220ms, 0ms;
+  }
+
+  .reply-preview, .correction-bar, .attachment-list, .select-toolbar, dialog[open] {
+    animation: reveal-controls 180ms var(--ease-out);
+  }
+  dialog[open]::backdrop { animation: fade-backdrop 180ms ease-out; }
+}
+
+@keyframes reveal-controls {
+  from { opacity: .35; transform: translateY(5px); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes fade-backdrop {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}

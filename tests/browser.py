@@ -221,7 +221,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), partial(StaticFiles, directory=fronte
     expect(page.get_by_role("button", name="Retry")).to_be_visible()
     page.get_by_role("button", name="Retry").click()
     expect(page.get_by_role("button", name="Retry")).to_be_hidden()
-    expect(page.get_by_text("A draft for Chen", exact=True)).to_have_count(1)
+    expect(page.locator("#message-rows").get_by_text("A draft for Chen", exact=True)).to_have_count(1)
     assert len(backend.sent) == 2
 
     # Offline translation still delivers the original. Attachments are staged.
@@ -290,7 +290,54 @@ with ThreadingHTTPServer(("127.0.0.1", 0), partial(StaticFiles, directory=fronte
     expect(mobile.get_by_role("heading", name="Inbox")).to_be_hidden()
     expect(mobile.get_by_role("textbox", name="Message", exact=True)).to_be_in_viewport()
     assert mobile.evaluate("document.documentElement.scrollWidth === innerWidth")
+    emoji_toggle = mobile.get_by_role("button", name="Insert emoji")
+    picker = mobile.locator("#emoji-picker")
+    emoji_toggle.tap()
+    expect(emoji_toggle).to_have_attribute("aria-expanded", "true")
+    expect(picker).not_to_have_attribute("inert", "")
+    picker.get_by_role("button", name="😀", exact=True).tap()
+    expect(mobile.get_by_role("textbox", name="Message", exact=True)).to_have_value("😀")
+    expect(picker).to_have_attribute("inert", "")
+    expect(picker).to_be_hidden()
+
     mobile.get_by_role("button", name="Back to inbox").tap()
     expect(mobile.get_by_role("heading", name="Inbox")).to_be_visible()
     assert not mobile_backend.errors, mobile_backend.errors
-    print("Chromium regression checks passed (desktop and 360px touch viewport)")
+    # Compare the same interactions with motion enabled and reduced. Inspect
+    # the opening animations in the same frame as each action.
+    for preference, animated in [("no-preference", True), ("reduce", False)]:
+        motion = browser.new_page(reduced_motion=preference)
+        motion_backend = Backend(motion)
+        motion.goto(origin)
+        chen = motion.get_by_role("button", name=re.compile("@chen"))
+        expect(chen).to_be_visible()
+        assert chen.evaluate("""button => {
+            button.click();
+            return document.querySelector('#active-chat').getAnimations().length > 0;
+        }""") == animated
+        toggle = motion.get_by_role("button", name="Insert emoji")
+        expect(toggle).to_be_visible()
+        assert toggle.evaluate("""button => {
+            button.click();
+            return document.querySelector('#emoji-picker').getAnimations().length > 0;
+        }""") == animated
+        motion.locator("#emoji-picker").get_by_role("button", name="😀", exact=True).focus()
+        motion.keyboard.press("Escape")
+        expect(toggle).to_be_focused()
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        expect(motion.locator("#emoji-picker")).to_have_attribute("inert", "")
+
+        motion.get_by_role("textbox", name="Message", exact=True).fill("Motion check")
+        send = motion.get_by_role("button", name="Send", exact=True)
+        assert send.evaluate("""button => {
+            button.click();
+            return document.querySelector('#message-rows article:last-child').getAnimations().length > 0;
+        }""") == animated
+        expect(motion.get_by_text("Motion check", exact=True).first).to_be_visible()
+        expect(send).to_be_disabled()
+        expect(motion.locator("#send-status")).to_be_empty()
+        assert len(motion_backend.sent) == 1
+        assert not motion_backend.errors, motion_backend.errors
+        motion.close()
+
+    print("Chromium regression checks passed (desktop, 360px touch, and reduced motion)")
