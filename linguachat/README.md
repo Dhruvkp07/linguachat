@@ -2,8 +2,7 @@
 
 A small multilingual 1-to-1 chat app. Users sign in with Google, pick a unique
 username and a preferred language, find friends by username or email, and see
-incoming messages, photos, and videos automatically translated into their own
-language.
+incoming messages and attachment captions translated into their own language.
 
 ## Architecture
 
@@ -21,16 +20,19 @@ language.
 - Original text + translated text stored separately, so each person always reads in their own language
 - "Show original" for translated messages
 - Same-language conversations bypass translation
-- Photo and video sharing, with optional captions that are translated the same way as text messages
-- Supabase Row Level Security for conversations, messages, and shared media
+- Audio, photo, and video attachments with a preview before sending
+- In-memory drafts, replies, read receipts, and send retry
+- Mobile inbox, dark mode, and optional writing suggestions
+- Supabase Row Level Security for conversations, messages, and storage uploads
 
 ## How the translation works
 
 Every user sets one "preferred language" in their profile. When you send a
 message (or a caption on a photo/video), the app translates it from your
 language into your chat partner's language *before* saving it, and stores
-both versions. Each side of the conversation always sees the message in their
-own language, with a "Show original" toggle to see what was actually typed.
+both versions. If the service fails, the app sends the original. When a
+translation is available for the recipient's current language, they can
+expand “Original text” to see what was typed.
 
 Example: you write in English, your friend's profile is set to Persian. You
 type in English → they see it in Persian. They reply in Persian → you see it
@@ -50,13 +52,15 @@ In Supabase Dashboard -> SQL Editor, paste the full contents of:
 
 `supabase/schema.sql`
 
-Run it. This script is safe to re-run — it creates the `profiles`,
-`conversations`, `conversation_members`, and `messages` tables (with the
-`username`, `message_type`, `media_url`, and `media_mime_type` columns),
-enables Row Level Security with the right policies, and creates a public
-`chat-media` storage bucket for photo/video uploads. If you already ran an
-older version of this schema, running the updated script will just add the
-missing columns/policies.
+Run the whole script. It creates or upgrades the tables, access policies,
+Realtime publications, storage bucket rules, and the database functions used
+for the inbox, direct chat creation, profile lookup, and read receipts.
+Existing conversations and messages are retained.
+
+For an existing deployment, coordinate the schema update, Edge Function
+deployment, and frontend release in the same window. The updated frontend
+requires the new database functions. Existing browser tabs should reload
+after the frontend release.
 
 ## 3. Configure Google login
 
@@ -101,7 +105,7 @@ The deployed function URL will be:
 
 `https://YOUR_PROJECT_REF.supabase.co/functions/v1/translate`
 
-You do NOT put the Gemini key in `app.js`.
+Keep the Gemini key in Supabase secrets. The function validates every language request against Supabase Auth before it calls Gemini.
 
 ## 6. Configure the frontend
 
@@ -140,8 +144,8 @@ Do not open `index.html` directly as a `file://` URL.
 2. Create an account on Render.
 3. New -> Static Site.
 4. Connect the GitHub repository.
-5. Build command: leave blank.
-6. Publish directory: `.`
+5. Set Root Directory to `linguachat`.
+6. Leave Build Command blank and set Publish Directory to `.`.
 7. Deploy.
 
 Render currently documents free static sites and free web services. Free web services can sleep after inactivity, but a static site does not need that server-side behavior.
@@ -160,11 +164,11 @@ In Supabase Dashboard -> Authentication -> URL Configuration, set the Site URL t
 
 - Keep the Gemini key only in Supabase secrets.
 - Never commit a service-role key.
-- The free MVP intentionally allows authenticated users to search profiles by exact email or by username. For a larger public product, consider friend requests or invite links in addition.
+- Signed-in users can find a profile by an exact email or username. Profile lookup omits the email address from the result.
 - Usernames are unique (case-insensitive) and limited to letters, numbers, and underscores, 3-20 characters, enforced both client-side and by a database constraint.
-- Shared photos/videos are stored in a **public** Supabase Storage bucket (`chat-media`) so both chat partners can load them without extra auth plumbing. Files get long, random names, but anyone who obtains a file's URL could view it — do not use this for sensitive content. A production version should switch to signed URLs with short expiry.
+- Message rows are visible only to conversation members. Attachments use direct public URLs, so anyone with a file URL can open it. Deleting a chat message removes it from the conversation but does not erase its stored attachment.
 - Translation (and any captions on shared media) is not end-to-end encrypted because the text is sent to the translation model. Do not market this as E2EE.
-- Add rate limiting, file-size/type validation on the server side, and other abuse controls before public launch. The frontend currently caps uploads at 25 MB and restricts to image/video MIME types, but that check happens in the browser and is not a security boundary by itself.
+- The browser and storage buckets enforce a 25 MB limit for chat attachments and a 5 MB limit for profile photos. Profile photos accept images. Attachments accept images, video, or audio.
 
 ## Troubleshooting
 
@@ -178,11 +182,11 @@ Check Supabase -> Edge Functions -> translate -> Logs and verify `GEMINI_API_KEY
 
 ### Messages don't appear live
 
-In Supabase, confirm `messages` is included in the `supabase_realtime` publication and that the SQL setup ran successfully. `schema.sql` does this for you, but if it was already added it's a no-op.
+In Supabase, confirm `messages`, `conversations`, and `conversation_members` are included in the `supabase_realtime` publication and that the SQL setup ran successfully. `schema.sql` does this for you, but if it was already added it's a no-op.
 
 ### Photo/video upload fails
 
-Confirm the `chat-media` bucket exists (Supabase Dashboard -> Storage) and that the storage policies from `schema.sql` ran without error. Also check the file is under 25 MB and is an image or video type.
+Confirm the `chat-media` bucket exists (Supabase Dashboard -> Storage) and that the storage policies from `schema.sql` ran without error. Also check the file is no larger than 25 MB and is an image, video, or audio type.
 
 ### Username taken / can't save profile
 

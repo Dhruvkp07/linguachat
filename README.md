@@ -2,7 +2,7 @@
 
 **A one-to-one chat app that translates incoming messages into the recipient’s preferred language.**
 
-Sign in with Google, choose a language, and find your chat partner by username or email. You can share photos, video and audio, and switch translated text back to the original wording.
+Sign in with Google, choose a language, and find your chat partner by username or email. Share photos, video, and audio, reply to messages, and expand a translation to see the original. Drafts stay with their conversations while you switch chats.
 
 [Live demo](https://linguachat-08g0.onrender.com) · [Message flow](#message-flow) · [Set up a local copy](#run-locally) · [Deployment guide](linguachat/README.md)
 
@@ -26,15 +26,13 @@ sequenceDiagram
         S->>Edge: Request translation
         Edge->>AI: Translate text
         AI-->>Edge: Return translation
-        Edge-->>S: Return translated text
+        Edge-->>S: Return translation or error
     end
-    S->>DB: Save original and translated text
-    DB-->>R: Notify via Supabase Realtime
-    R->>DB: Fetch updated messages
-    DB-->>R: Return original and translated text
+    S->>DB: Save original and any translation
+    DB-->>R: Deliver message via Supabase Realtime
 ```
 
-Same-language sends skip the translation call. When sharing a file, the browser uploads it to Supabase Storage and saves its URL in the message. The translation step processes the caption text.
+Same-language sends skip the translation call. If translation is unavailable, the message still goes through in its original language. Attachments and their optional caption are sent together. Only the caption is translated.
 
 | Component | Role |
 | --- | --- |
@@ -63,8 +61,26 @@ python -m http.server 5500
 
 Open [localhost:5500](http://localhost:5500). To try translations, use two Google accounts with different preferred languages.
 
+## Checks
+
+Run the database regression checks from the repository root.
+
+```bash
+npm --prefix tests ci
+npm --prefix tests test
+LINGUACHAT_LEGACY_REF=77c5993 npm --prefix tests test
+```
+
+Run the browser regression checks from the repository root. The test starts a local static server and uses the real Supabase browser SDK with fixture responses for Auth, Realtime, Storage, and translation.
+
+```bash
+python -m pip install playwright
+python -m playwright install chromium
+python tests/browser.py
+```
+
 ## Privacy and access
 
-Supabase Row Level Security controls conversation and message access. Shared media lives in a public bucket and can be opened by anyone with its URL. Translation sends message or caption text to Gemini. The Gemini key belongs in the Edge Function secrets.
+Supabase Row Level Security controls conversation and message access. Shared media lives in a public bucket and can be opened by anyone with its URL. Translation sends message or caption text to Gemini. Writing suggestions are off by default and send drafts only after you enable them in Settings. The Gemini key belongs in the Edge Function secrets.
 
 [Setup and troubleshooting](linguachat/README.md) · [License](linguachat/LICENSE)

@@ -43,202 +43,90 @@ function json(body: unknown, status = 200) {
   });
 }
 
-Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") {
-    return new Response("ok", { headers: corsHeaders });
+const MODEL_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent";
+
+async function verifyUser(request: Request): Promise<number> {
+  const authorization = request.headers.get("Authorization");
+  if (!authorization || !/^Bearer [^\s]+$/i.test(authorization)) return 401;
+
+  const url = Deno.env.get("SUPABASE_URL");
+  try {
+    const publishableKeys = Deno.env.get("SUPABASE_PUBLISHABLE_KEYS");
+    const key = (publishableKeys && JSON.parse(publishableKeys).default) || Deno.env.get("SUPABASE_ANON_KEY");
+    if (!url || !key) return 503;
+    const response = await fetch(`${url}/auth/v1/user`, {
+      headers: { Authorization: authorization, apikey: key },
+      signal: AbortSignal.timeout(3500),
+    });
+    if (response.status === 401 || response.status === 403) return 401;
+    if (!response.ok) return 503;
+    const user = await response.json();
+    return user?.id && user.role === "authenticated" ? 200 : 401;
+  } catch {
+    return 503;
+  }
+}
+
+Deno.serve(async (request) => {
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders });
+  if (request.method !== "POST") return json({ error: "Method not allowed." }, 405);
+
+  const auth = await verifyUser(request);
+  if (auth !== 200) {
+    return json({ error: auth === 401 ? "Sign in to continue." : "Authentication is temporarily unavailable." }, auth);
   }
 
-  if (req.method !== "POST") {
-    return json({ error: "Method not allowed" }, 405);
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "Use a JSON request body." }, 400);
   }
+  const text = typeof body?.text === "string" ? body.text.trim() : "";
+  const source = typeof body?.sourceLanguage === "string" ? body.sourceLanguage.toLowerCase() : "";
+  const target = typeof body?.targetLanguage === "string" ? body.targetLanguage.toLowerCase() : "";
+  const mode = body?.mode ?? "translate";
+
+  if (!text || text.length > 3000) return json({ error: "Use 1 to 3,000 characters." }, 400);
+  if (mode !== "translate" && mode !== "correct") return json({ error: "Unsupported request mode." }, 400);
+  if (!Object.hasOwn(LANGUAGE_NAMES, source) || (mode === "translate" && !Object.hasOwn(LANGUAGE_NAMES, target))) {
+    return json({ error: "Unsupported language." }, 400);
+  }
+  if (mode === "translate" && source === target) return json({ translation: text });
+
+  const apiKey = Deno.env.get("GEMINI_API_KEY");
+  if (!apiKey) return json({ error: "Language service is not configured." }, 503);
+
+  const instruction = mode === "correct"
+    ? `Proofread the message in ${LANGUAGE_NAMES[source]}. Fix grammar, spelling, and punctuation. Preserve meaning, tone, names, formatting, and emojis. Return only the corrected text. If it is already correct, return it unchanged.`
+    : `Translate the message into ${LANGUAGE_NAMES[target]}. The sender's preferred language is ${LANGUAGE_NAMES[source]}. Preserve meaning, tone, names, formatting, and emojis. Return only the translated text.`;
 
   try {
-    const auth = req.headers.get("Authorization");
-
-    if (!auth?.startsWith("Bearer ")) {
-      return json({ error: "Unauthorized" }, 401);
+    const response = await fetch(MODEL_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+      signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: instruction }] },
+        contents: [{ role: "user", parts: [{ text }] }],
+        generationConfig: { temperature: 0.1, maxOutputTokens: 4000 },
+      }),
+    });
+    if (!response.ok) {
+      console.error("Language service response status", response.status);
+      return json({ error: "Language service is temporarily unavailable." }, 502);
     }
-
-    const body = await req.json();
-
-    const text = String(body?.text ?? "").trim();
-    const sourceCode = String(body?.sourceLanguage ?? "").toLowerCase();
-    const targetCode = String(body?.targetLanguage ?? "").toLowerCase();
-    const mode = String(body?.mode ?? "translate").toLowerCase();
-
-    const sourceLanguage = LANGUAGE_NAMES[sourceCode];
-    const targetLanguage = LANGUAGE_NAMES[targetCode];
-
-    if (!text) {
-      return json({ error: "Text is required." }, 400);
+    const result = await response.json();
+    const candidate = result?.candidates?.[0];
+    const output = candidate?.content?.parts?.filter((part: { thought?: boolean }) => !part.thought)
+      .map((part: { text?: string }) => part.text ?? "").join("").trim();
+    if (!output || candidate.finishReason !== "STOP") {
+      return json({ error: "Language service returned an incomplete response." }, 502);
     }
-
-    if (text.length > 3000) {
-      return json({ error: "Message is too long." }, 400);
-    }
-
-    if (!sourceLanguage) {
-      return json({
-        error: `Unsupported source language: ${sourceCode}`,
-      }, 400);
-    }
-
-    const apiKey = Deno.env.get("GEMINI_API_KEY");
-
-    if (!apiKey) {
-      console.error("GEMINI_API_KEY is missing");
-      return json({ error: "GEMINI_API_KEY is missing." }, 500);
-    }
-
-
-    if (mode === "correct") {
-      console.log(`Correcting text in ${sourceLanguage}, keyPresent=${Boolean(apiKey)}`);
-
-      const correctionPrompt =
-        `You are a writing assistant. Correct any grammar, spelling, and punctuation errors in the following ${sourceLanguage} message. ` +
-        `If the text is already correct, return it unchanged. ` +
-        `Lightly enhance clarity if needed, but preserve the original meaning, tone, and style. ` +
-        `Return ONLY the corrected text. Do not explain anything.\n\n` +
-        `MESSAGE:\n${text}`;
-
-      const geminiResponse = await fetch(
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-goog-api-key": apiKey,
-          },
-          body: JSON.stringify({
-            contents: [
-              { role: "user", parts: [{ text: correctionPrompt }] },
-            ],
-            generationConfig: {
-              temperature: 0.1,
-              maxOutputTokens: 500,
-            },
-          }),
-        }
-      );
-
-      const result = await geminiResponse.json();
-
-      if (!geminiResponse.ok) {
-        console.error("Gemini API error:", JSON.stringify(result));
-        return json(
-          { error: "Gemini API request failed.", status: geminiResponse.status, details: result?.error?.message ?? result },
-          502
-        );
-      }
-
-      const corrected = result?.candidates?.[0]?.content?.parts
-        ?.map((part: { text?: string }) => part.text ?? "")
-        .join("")
-        .trim();
-
-      if (!corrected) {
-        return json({ corrected: text, changed: false });
-      }
-
-      const changed = corrected.toLowerCase() !== text.toLowerCase();
-      return json({ corrected, changed });
-    }
-
-
-    if (!targetLanguage) {
-      return json({
-        error: `Unsupported target language: ${targetCode}`,
-      }, 400);
-    }
-
-    if (sourceCode === targetCode) {
-      return json({ translation: text });
-    }
-
-    console.log(
-      `Translating ${sourceLanguage} -> ${targetLanguage}, keyPresent=${Boolean(apiKey)}, keyLength=${apiKey.length}`
-    );
-
-    const prompt =
-      `Translate the following message from ${sourceLanguage} to ${targetLanguage}. ` +
-      `Preserve meaning, tone, punctuation, emojis, names, URLs, numbers, and line breaks. ` +
-      `Return only the translation. Do not explain anything.\n\n` +
-      `MESSAGE:\n${text}`;
-
-    const geminiResponse = await fetch(
-      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": apiKey,
-        },
-        body: JSON.stringify({
-          contents: [
-            {
-              role: "user",
-              parts: [{ text: prompt }],
-            },
-          ],
-          generationConfig: {
-            temperature: 0.1,
-            maxOutputTokens: 500,
-          },
-        }),
-      }
-    );
-
-    const result = await geminiResponse.json();
-
-    console.log("Gemini status:", geminiResponse.status);
-
-    if (!geminiResponse.ok) {
-      console.error(
-        "Gemini API error:",
-        JSON.stringify(result)
-      );
-
-      return json(
-        {
-          error: "Gemini API request failed.",
-          status: geminiResponse.status,
-          details: result?.error?.message ?? result,
-        },
-        502
-      );
-    }
-
-    const translation = result?.candidates?.[0]?.content?.parts
-      ?.map((part: { text?: string }) => part.text ?? "")
-      .join("")
-      .trim();
-
-    if (!translation) {
-      console.error(
-        "Gemini returned no translation:",
-        JSON.stringify(result)
-      );
-
-      return json(
-        {
-          error: "Gemini returned an empty response.",
-        },
-        502
-      );
-    }
-
-    return json({ translation });
-  } catch (error) {
-    console.error("Function error:", error);
-
-    return json(
-      {
-        error:
-          error instanceof Error
-            ? error.message
-            : "Translation failed.",
-      },
-      500
-    );
+    return mode === "correct"
+      ? json({ corrected: output, changed: output !== text })
+      : json({ translation: output });
+  } catch {
+    return json({ error: "Language service timed out or could not be reached." }, 502);
   }
 });
