@@ -75,6 +75,8 @@ begin
 end;
 $$;
 
+revoke execute on function public.touch_conversation_updated_at() from public, anon, authenticated;
+
 drop trigger if exists messages_touch_conversation on messages;
 create trigger messages_touch_conversation
   after insert or delete on messages
@@ -125,11 +127,11 @@ create policy "profiles_update_self" on profiles
 
 -- This membership check runs as the schema owner so policies on the membership
 -- table can use it without querying themselves through RLS.
-create or replace function public.is_conversation_member(chat_id uuid)
+create or replace function public.is_conversation_member(conversation_uuid uuid)
 returns boolean language sql stable security definer set search_path = '' as $$
   select exists (
     select 1 from public.conversation_members
-    where conversation_id = chat_id and user_id = (select auth.uid())
+    where conversation_id = conversation_uuid and user_id = (select auth.uid())
   );
 $$;
 revoke all on function public.is_conversation_member(uuid) from public, anon;
