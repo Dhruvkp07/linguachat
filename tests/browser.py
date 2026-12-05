@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 from threading import Thread
+from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
@@ -42,6 +43,7 @@ class Backend:
         self.failed_write = False
         self.failed_translation = False
         self.pending_translation = None
+        self.translations = []
         self.pending_correction = None
         self.chat_rows = [message(i) for i in range(1, 71)]
         self.chat_rows[-1].update(original_text="Hola", original_language="es", translated_text="Hello")
@@ -71,6 +73,13 @@ class Backend:
             "access-control-allow-origin": "*", "access-control-allow-headers": "*",
             "access-control-allow-methods": "GET,POST,PATCH,DELETE,OPTIONS",
         })
+
+    def wait_for_translation(self, page, count):
+        deadline = monotonic() + 5
+        while len(self.translations) < count and monotonic() < deadline:
+            page.wait_for_timeout(20)
+        assert len(self.translations) == count, self.translations
+        return self.pending_translation
 
     def respond(self, route):
         request = route.request
@@ -104,6 +113,8 @@ class Backend:
             self.read.extend(body["message_ids"])
             self.reply(route, {})
         elif endpoint == "translate":
+            if body["mode"] == "translate":
+                self.translations.append(body)
             if body["mode"] == "correct":
                 self.pending_correction = route
             elif self.failed_translation:
@@ -303,6 +314,78 @@ with ThreadingHTTPServer(("127.0.0.1", 0), partial(StaticFiles, directory=fronte
     mobile.get_by_role("button", name="Back to inbox").tap()
     expect(mobile.get_by_role("heading", name="Inbox")).to_be_visible()
     assert not mobile_backend.errors, mobile_backend.errors
+
+    # Start with a caption that arrived during a translator outage.
+    reader = browser.new_page(viewport={"width": 360, "height": 780}, is_mobile=True, has_touch=True)
+    reader.add_init_script("""Object.defineProperty(window, 'speechSynthesis', {value: {
+        getVoices: () => [{lang: 'es-ES', localService: true}], addEventListener() {},
+        speak(speech) { window.spoken = [speech.text, speech.lang]; }, cancel() { window.spoken = null; }
+    }});
+    Object.defineProperty(window, 'SpeechSynthesisUtterance', {value: class {
+        constructor(text) { this.text = text; }
+    }});""")
+    service = Backend(reader)
+    service.chat_rows = [message(1, text="Buenos días", original_language="es", message_type="image")]
+    service.failed_translation = True
+    reader.goto(origin)
+    reader.get_by_role("button", name=re.compile("@bobby")).click()
+    rows = reader.locator("#message-rows")
+    expect(rows.get_by_text("Buenos días", exact=True)).to_be_visible()
+    retry = rows.get_by_role("button", name="Retry translation")
+    expect(retry).to_be_visible()
+    assert len(service.translations) == 1
+    service.failed_translation = False
+    retry.click()
+    service.reply(service.wait_for_translation(reader, 2), {"translation": "Good morning"})
+    expect(rows.get_by_text("Good morning", exact=True)).to_be_visible()
+    reader.get_by_role("button", name="Bilingual view").click()
+    expect(rows.get_by_text("Buenos días", exact=True)).to_be_visible()
+    rows.get_by_role("button", name="Listen").click()
+    assert reader.evaluate("window.spoken") == ["Buenos días", "es-ES"]
+    rows.get_by_role("button", name="Stop", exact=True).click()
+    assert reader.evaluate("window.spoken") is None
+    assert not service.sent
+
+    # A language change refreshes the caption from its original. Coming back
+    # to a previously translated chat reuses the account's in-memory result.
+    reader.get_by_role("button", name="Back to inbox").click()
+    reader.get_by_role("button", name="Settings", exact=True).click()
+    reader.get_by_role("dialog", name="Settings").get_by_label("Preferred language").select_option("fr")
+    reader.get_by_role("button", name="Save changes").click()
+    expect(reader.get_by_text("Changes saved.")).to_be_visible()
+    reader.get_by_role("button", name="Close settings").click()
+    reader.get_by_role("button", name=re.compile("@bobby")).click()
+    service.wait_for_translation(reader, 3)
+    assert service.translations[-1] == {"text": "Buenos días", "sourceLanguage": "es", "targetLanguage": "fr", "mode": "translate"}
+    service.reply(service.pending_translation, {"translation": "Bonjour"})
+    expect(rows.get_by_text("Bonjour", exact=True)).to_be_visible()
+    reader.get_by_role("button", name="Back to inbox").click()
+    reader.get_by_role("button", name=re.compile("@chen")).click()
+    reader.get_by_role("button", name="Back to inbox").click()
+    reader.get_by_role("button", name=re.compile("@bobby")).click()
+    expect(rows.get_by_text("Bonjour", exact=True)).to_be_visible()
+    assert len(service.translations) == 3
+
+    # Editing invalidates a preview. Sending while the next preview is in
+    # flight shares that request and records exactly what the sender sees.
+    draft = reader.get_by_role("textbox", name="Message", exact=True)
+    preview = reader.get_by_role("button", name="Preview translation")
+    draft.fill("Salut")
+    preview.click()
+    service.wait_for_translation(reader, 4)
+    draft.fill("À demain")
+    service.reply(service.pending_translation, {"translation": "Hola"})
+    expect(reader.locator("#draft-preview")).to_be_hidden()
+    preview.click()
+    service.wait_for_translation(reader, 5)
+    assert reader.evaluate("document.documentElement.scrollWidth === innerWidth")
+    reader.get_by_role("button", name="Send", exact=True).click()
+    service.reply(service.pending_translation, {"translation": "Hasta mañana"})
+    expect(rows.get_by_text("Hasta mañana", exact=True)).to_be_visible()
+    assert len(service.translations) == 5 and len(service.sent) == 1
+    assert service.sent[0]["original_text"] == "À demain" and service.sent[0]["translated_text"] == "Hasta mañana"
+    assert not service.errors, service.errors
+    reader.close()
     # Compare the same interactions with motion enabled and reduced. Inspect
     # the opening animations in the same frame as each action.
     for preference, animated in [("no-preference", True), ("reduce", False)]:

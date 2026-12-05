@@ -2,7 +2,7 @@
 
 **A one-to-one chat app that translates incoming messages into the recipient’s preferred language.**
 
-Sign in with Google, choose a language, and find your chat partner by username or email. Share photos, video, and audio, reply to messages, and expand a translation to see the original. Drafts stay with their conversations while you switch chats.
+Sign in with Google, choose your reading language, and find a friend by username or email. Write a message or photo caption and LinguaChat translates it for your friend. Tap **Preview translation** to check the wording before sending, or turn on **Bilingual view** to read both versions together.
 
 [Live demo](https://linguachat-08g0.onrender.com) · [Message flow](#message-flow) · [Set up a local copy](#run-locally) · [Deployment guide](linguachat/README.md)
 
@@ -11,6 +11,8 @@ Sign in with Google, choose a language, and find your chat partner by username o
 | “Are you free tomorrow?” | “¿Estás libre mañana?” |
 
 *Illustrative message pair.*
+
+In bilingual view, tap **Listen** beside a phrase to hear how your friend wrote it, or how your outgoing message sounds in their language. The control appears when your browser offers a matching on-device voice.
 
 ## Message flow
 
@@ -32,7 +34,7 @@ sequenceDiagram
     DB-->>R: Deliver message via Supabase Realtime
 ```
 
-Same-language sends skip the translation call. If translation is unavailable, the message still goes through in its original language. Attachments and their optional caption are sent together. Only the caption is translated.
+Same-language sends skip the translation call. If translation is unavailable, the message still goes through in its original language. The recipient’s browser automatically requests a translation when that message is visible. It does the same for visible messages after a reading-language change. If the service is still unavailable, the recipient can retry from the bubble. Attachments and their optional caption are sent together. Only the caption is translated.
 
 | Component | Role |
 | --- | --- |
@@ -81,6 +83,6 @@ python tests/browser.py
 
 ## Privacy and access
 
-Supabase Row Level Security controls conversation and message access. Shared media lives in a public bucket and can be opened by anyone with its URL. Translation sends message or caption text to Gemini. Writing suggestions are off by default and send drafts only after you enable them in Settings. The Gemini key belongs in the Edge Function secrets.
+Supabase Row Level Security controls conversation and message access. Shared media lives in a public bucket and can be opened by anyone with its URL. Translation sends message or caption text to Gemini. Previewing sends the current draft to the same service. An unchanged preview is reused when sending. Automatic writing suggestions are off by default. Recovered translations stay in memory for the signed-in session. The Gemini key belongs in the Edge Function secrets.
 
 [Setup and troubleshooting](linguachat/README.md) · [License](linguachat/LICENSE)

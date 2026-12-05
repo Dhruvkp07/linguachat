@@ -19,6 +19,9 @@ incoming messages and attachment captions translated into their own language.
 - Realtime message delivery
 - Original text + translated text stored separately, so each person always reads in their own language
 - "Show original" for translated messages
+- Bilingual view for reading both versions together and a sender-side view of the delivered translation
+- Optional draft translation preview, reused when the wording and language pair still match
+- Automatic translation of visible incoming messages after an outage or a change of reading language, with a retry button if needed
 - Same-language conversations bypass translation
 - Audio, photo, and video attachments with a preview before sending
 - In-memory drafts, replies, read receipts, and send retry
