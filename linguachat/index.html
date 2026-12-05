@@ -109,6 +109,15 @@
         </div>
 
         <form class="compose-panel" id="composer">
+          <div class="language-tools">
+            <span id="language-route"></span>
+            <button type="button" id="bilingual-view" aria-pressed="false">Bilingual view</button>
+            <button type="button" id="preview-button" hidden>Preview translation</button>
+          </div>
+          <div id="draft-preview" class="draft-preview" hidden>
+            <div><strong id="preview-heading"></strong><p id="preview-text" role="status" dir="auto"></p></div>
+            <button type="button" id="close-preview" class="icon-button" aria-label="Close translation preview">×</button>
+          </div>
           <div id="reply-preview-bar" class="reply-preview hidden">
             <strong>Replying to</strong>
             <span id="reply-preview-text" dir="auto"></span>

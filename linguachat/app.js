@@ -73,8 +73,11 @@ const owns = (message) => message.sender_id === state.account?.id;
 
 function messageText(message) {
   if (!message) return "";
-  if (!owns(message) && message.target_language === state.account?.profile?.language) {
-    return message.translated_text || message.original_text || "";
+  if (!owns(message) && state.account?.profile) {
+    const target = state.account.profile.language;
+    if (message.target_language === target && message.translated_text) return message.translated_text;
+    const recovered = state.account.translations.get(`${message.id}:${target}`);
+    if (recovered?.text) return recovered.text;
   }
   return message.original_text || "";
 }
@@ -136,6 +139,8 @@ async function lookupProfile(name) {
 }
 
 function resetAccount() {
+  stopPronunciation();
+  readingObserver?.disconnect();
   clearTimeout(state.inboxTimer);
   clearTimeout(state.thread?.refreshTimer);
   const old = state.account;
@@ -145,6 +150,8 @@ function resetAccount() {
   state.inbox = [];
   state.drafts.clear();
   state.outbox.clear();
+  $("draft-preview").hidden = true;
+  $("preview-text").textContent = "";
   state.usernameVersion++;
   clearCorrection();
   for (const id of state.photoPreviews.keys()) clearPhotoPreview(id);
@@ -172,7 +179,8 @@ async function syncSession(session) {
   }
   if (state.account?.id === session.user.id) return;
   resetAccount();
-  const account = { id: session.user.id, user: session.user, profile: null };
+  const account = { id: session.user.id, user: session.user, profile: null, translations: new Map(),
+    readingRequests: 0, bilingual: preference(`lc-bilingual:${session.user.id}`) === "true" };
   state.account = account;
   try {
     const { data, error } = await state.client.from("profiles").select("*").eq("id", account.id).maybeSingle();
@@ -448,6 +456,7 @@ function animatePanel(panel, offset, duration) {
 }
 
 function showInbox(focus = true) {
+  stopPronunciation();
   const wasOpen = $("chat-view").classList.contains("thread-open");
   setEmojiPicker(false);
   $("chat-view").classList.remove("thread-open");
@@ -461,6 +470,10 @@ function renderChatHeader() {
   const { friend } = state.thread;
   $("chat-title").textContent = handle(friend);
   $("chat-subtitle").textContent = `Prefers ${languageName(friend.language)}`;
+  const source = state.account.profile.language;
+  $("language-route").textContent = source === friend.language ? languageName(source) : `${languageName(source)} ⇄ ${languageName(friend.language)}`;
+  $("bilingual-view").setAttribute("aria-pressed", String(state.account.bilingual));
+  renderPreview();
   const content = avatar(friend);
   if ($("chat-head-avatar").dataset.content !== content) {
     $("chat-head-avatar").innerHTML = content;
@@ -472,15 +485,18 @@ function openThread(chat) {
   const wasOpen = $("chat-view").classList.contains("thread-open");
   $("chat-view").classList.add("thread-open");
   if (state.thread?.id === chat.id) {
+    translateVisibleRows();
     if (!wasOpen && mobileLayout.matches) animatePanel($("active-chat"), "translateX(28px)", 240);
     markRead();
     return;
   }
   clearTimeout(state.thread?.refreshTimer);
+  stopPronunciation();
+  readingObserver?.disconnect();
   const thread = {
     id: chat.id, friend: chat.friend, messages: new Map(), cursor: null, hasOlder: false,
     request: 0, olderLoading: false, ready: false, selecting: false, selected: new Set(),
-    revisions: new Map(), revision: 0, readInFlight: false, refreshTimer: null,
+    revisions: new Map(), revision: 0, readInFlight: false, refreshTimer: null, visibleRows: new Set(),
   };
   state.thread = thread;
   hide("empty-chat");
@@ -680,16 +696,87 @@ function markRead() {
   }, () => { thread.readInFlight = false; });
 }
 
+function needsTranslation(message, target) {
+  return !owns(message) && Boolean(message.original_text && message.original_language)
+    && message.original_language !== target && !(message.target_language === target && message.translated_text);
+}
+
+let readingObserver;
+let localVoices = [];
+let pronunciation = null;
+
+function voiceFor(language) {
+  return localVoices.find(voice => voice.lang.toLowerCase().split(/[-_]/)[0] === language);
+}
+
+function stopPronunciation() {
+  if (!pronunciation) return;
+  const { button } = pronunciation;
+  pronunciation = null;
+  window.speechSynthesis.cancel();
+  button.textContent = "Listen";
+}
+
+function playPronunciation(button, message) {
+  const wasPlaying = pronunciation?.button === button;
+  stopPronunciation();
+  if (wasPlaying) return;
+  const { otherText, otherLang } = translationLabels(message);
+  const voice = voiceFor(otherLang);
+  if (!voice || !otherText) return;
+  const speech = new SpeechSynthesisUtterance(otherText);
+  speech.voice = voice;
+  speech.lang = voice.lang;
+  pronunciation = { button, speech };
+  button.textContent = "Stop";
+  speech.onend = speech.onerror = () => {
+    if (pronunciation?.speech !== speech) return;
+    pronunciation = null;
+    button.textContent = "Listen";
+  };
+  window.speechSynthesis.speak(speech);
+}
+
+function translateVisibleRows() {
+  const { thread, account } = state;
+  if (!thread || !account || document.hidden || (mobileLayout.matches && !$("chat-view").classList.contains("thread-open"))) return;
+  const target = account.profile.language;
+  for (const id of thread.visibleRows) {
+    if (account.readingRequests >= 2) break;
+    const message = thread.messages.get(id);
+    const key = `${id}:${target}`;
+    if (!message || !needsTranslation(message, target) || account.translations.has(key)) continue;
+    account.translations.set(key, { pending: true });
+    account.readingRequests++;
+    void requestTranslation(message.original_text, message.original_language, target)
+      .then(text => account.translations.set(key, { text }))
+      .catch(() => account.translations.set(key, { failed: true }))
+      .finally(() => {
+        account.readingRequests--;
+        if (account !== state.account) return;
+        if (state.thread?.id === message.conversation_id && target === account.profile.language) {
+          renderMessages();
+          renderReply();
+          renderInbox();
+        }
+        translateVisibleRows();
+      });
+  }
+}
+
 function translationLabels(message) {
-  if (owns(message) || !message.original_text || !message.target_language) return {};
-  if (message.target_language !== state.account.profile.language) {
-    return { note: message.translated_text ? "From an earlier language preference" : "" };
+  if (!message.original_text) return {};
+  const mine = owns(message);
+  const target = mine ? message.target_language : state.account.profile.language;
+  const recovered = state.account.translations.get(`${message.id}:${target}`);
+  const translation = (target === message.target_language && message.translated_text) || recovered?.text;
+  if (translation && message.original_language !== target) {
+    return { otherText: mine ? translation : message.original_text, otherLang: mine ? target : message.original_language,
+      summary: mine ? `Sent translation · ${languageName(target)}` : "Original text",
+      note: mine ? "" : `Translated to ${languageName(target)}` };
   }
-  if (message.translated_text && message.translated_text !== message.original_text) {
-    return { original: message.original_text, note: `Translated to ${languageName(message.target_language)}` };
-  }
-  if (!message.translated_text && message.original_language !== message.target_language) {
-    return { note: "Translation unavailable · original shown" };
+  if (needsTranslation(message, target)) {
+    return recovered?.failed ? { note: "Original shown", retry: true } : { note: `Translating to ${languageName(target)}…` };
   }
   return {};
 }
@@ -729,6 +816,7 @@ function renderMessages({ follow = false, prepend = false, animateArrival = fals
     existing.delete(message.id);
     updateMessageRow(row, message, previous, thread);
     if (row !== next) rows.insertBefore(row, next);
+    if (arriving) readingObserver.observe(row);
     if (arriving && animateArrival && (follow || atBottom) && !reducedMotion.matches) {
       // Animate the stable row so delivery receipts never replay the entry.
       row.animate([
@@ -738,7 +826,12 @@ function renderMessages({ follow = false, prepend = false, animateArrival = fals
     }
     next = row.nextElementSibling;
   }
-  for (const row of existing.values()) row.remove();
+  for (const row of existing.values()) {
+    if (pronunciation && row.contains(pronunciation.button)) stopPronunciation();
+    readingObserver.unobserve(row);
+    thread.visibleRows.delete(row.dataset.msgId);
+    row.remove();
+  }
 
   if (thread.ready) status("history-state", messages.length ? "" : "No messages here yet. Say hello!");
   updateHistoryButton();
@@ -760,7 +853,8 @@ function updateMessageRow(row, message, previous, thread) {
   const date = new Date(message.created_at);
   const day = date.toDateString() !== new Date(previous?.created_at).toDateString()
     ? dayLabel.format(date) : "";
-  const { note, original } = translationLabels(message);
+  const { note, retry, otherText, otherLang, summary } = translationLabels(message);
+  const alternate = otherText ? `<div class="original-text" lang="${escapeHtml(otherLang)}" dir="auto">${escapeHtml(otherText)}</div>` : "";
   const text = messageText(message);
   const quote = reply ? (snippet(reply) || "Message").slice(0, 100) : "";
   const markup = `${day ? `<div class="day-divider">${escapeHtml(day)}</div>` : ""}
@@ -770,8 +864,11 @@ function updateMessageRow(row, message, previous, thread) {
         ${message.reply_to_id ? (reply ? `<button type="button" class="reply-quote" data-action="jump" data-target="${reply.id}">${escapeHtml(quote)}</button>` : '<div class="reply-quote unavailable">Earlier message</div>') : ""}
         ${mediaMarkup(message)}
         ${text ? `<div class="bubble-text" dir="auto">${escapeHtml(text)}</div>` : ""}
-        ${note ? `<div class="translation-note">${escapeHtml(note)}</div>` : ""}
-        ${original ? `<details class="original"><summary>Original text</summary><div class="original-text" dir="auto">${escapeHtml(original)}</div></details>` : ""}
+        ${note ? `<div class="translation-note">${escapeHtml(note)}${retry ? '<button type="button" class="translation-retry" data-action="translate">Retry translation</button>' : ""}</div>` : ""}
+        ${alternate ? (state.account.bilingual
+          ? `<div class="parallel-text"><strong class="translation-note">${escapeHtml(languageName(otherLang))}</strong>
+              ${voiceFor(otherLang) ? '<button type="button" class="listen-button" data-action="listen">Listen</button>' : ""}${alternate}</div>`
+          : `<details class="original"><summary>${escapeHtml(summary)}</summary>${alternate}</details>`) : ""}
         <div class="message-footer"><div class="message-meta"><time datetime="${escapeHtml(message.created_at)}" title="${escapeHtml(fullDateLabel.format(date))}">${timeLabel.format(date)}</time>
           <span class="message-delivery"></span>
         </div>
@@ -785,6 +882,7 @@ function updateMessageRow(row, message, previous, thread) {
   row.className = `message-row${mine ? " mine" : ""}${selected ? " selected" : ""}`;
   row.dataset.msgId = message.id;
   if (row.renderedMarkup !== markup) {
+    if (pronunciation && row.contains(pronunciation.button)) stopPronunciation();
     const originalOpen = row.querySelector(".original")?.open;
     // Keep the actual media node so receipt updates and selection don't restart playback.
     const media = row.querySelector("video, audio");
@@ -807,6 +905,13 @@ function messageAction(event) {
   const message = thread.messages.get(action.closest("[data-msg-id]").dataset.msgId);
   if (!message) return;
   switch (action.dataset.action) {
+    case "listen": playPronunciation(action, message); break;
+    case "translate":
+      state.account.translations.delete(`${message.id}:${state.account.profile.language}`);
+      thread.visibleRows.add(message.id);
+      translateVisibleRows();
+      renderMessages();
+      break;
     case "reply": setReply(message); break;
     case "delete": void deleteMessages([message.id]); break;
     case "jump": {
@@ -911,6 +1016,7 @@ function updateComposerButtons() {
 
 function renderComposer() {
   $("message-input").value = currentDraft().text;
+  renderPreview();
   clearCorrection();
   setEmojiPicker(false);
   status("send-status", state.outbox.get(state.thread.id)?.notice || "", Boolean(state.outbox.get(state.thread.id)?.failed));
@@ -959,10 +1065,48 @@ async function languageRequest(text, sourceLanguage, targetLanguage, mode) {
   return data;
 }
 
+async function requestTranslation(text, source, target) {
+  const data = await languageRequest(text, source, target, "translate");
+  if (typeof data?.translation !== "string" || !data.translation.trim()) throw new Error("Empty translation");
+  return data.translation;
+}
+
+function renderPreview() {
+  const draft = currentDraft();
+  const source = state.account.profile.language;
+  const target = state.thread.friend.language;
+  const text = draft.text.trim();
+  const preview = draft.preview;
+  if (preview && (preview.text !== text || preview.source !== source || preview.target !== target)) draft.preview = null;
+  $("preview-button").hidden = !text || !target || source === target || Boolean(draft.preview?.translation);
+  $("preview-button").disabled = Boolean(draft.preview?.pending);
+  $("draft-preview").hidden = !draft.preview;
+  $("preview-heading").textContent = draft.preview ? `Preview in ${languageName(target)}` : "";
+  $("preview-text").textContent = draft.preview?.translation || (draft.preview?.pending ? "Translating…" : draft.preview ? "Translation unavailable. Try preview again." : "");
+}
+
+async function previewDraft() {
+  const draft = currentDraft();
+  if (draft.preview?.pending || draft.preview?.translation) return;
+  const preview = { text: draft.text.trim(), source: state.account.profile.language, target: state.thread.friend.language, pending: true };
+  preview.request = requestTranslation(preview.text, preview.source, preview.target);
+  draft.preview = preview;
+  renderPreview();
+  try {
+    preview.translation = await preview.request;
+  } catch {
+    // Keep the draft editable and let the sender retry.
+  } finally {
+    preview.pending = false;
+    if (state.thread && currentDraft() === draft && draft.preview === preview) renderPreview();
+  }
+}
+
 function onComposerInput(suggest = true) {
   if (!state.thread) return;
   const draft = currentDraft();
   draft.text = $("message-input").value;
+  renderPreview();
   autoResize();
   updateComposerButtons();
   clearCorrection();
@@ -1000,6 +1144,8 @@ function queueSend(event) {
   const files = draft.files.length ? draft.files : [null];
   const parts = files.map((file, index) => ({
     file,
+    preview: index === 0 && draft.preview?.source === language && draft.preview.target === target
+      && draft.preview.text === text && (draft.preview.pending || draft.preview.translation) ? draft.preview.request : null,
     message: {
       id: crypto.randomUUID(),
       conversation_id: thread.id,
@@ -1068,11 +1214,10 @@ async function saveMessagePart(job, part) {
   const { original_text: text, original_language: source, target_language: target } = message;
   if (!part.prepared) {
     message.translated_text = source === target ? text : null;
-    if (text && source !== target) {
+    if (text && !message.translated_text) {
+      updateOutbox(job, `Translating to ${languageName(target)}…`);
       try {
-        const data = await languageRequest(text, source, target, "translate");
-        if (typeof data?.translation !== "string" || !data.translation.trim()) throw new Error("Empty translation");
-        message.translated_text = data.translation;
+        message.translated_text = await (part.preview || requestTranslation(text, source, target));
       } catch {
         job.untranslated = true;
       }
@@ -1154,8 +1299,11 @@ async function saveSettings(event) {
     clearPhotoPreview("settings-photo-preview");
     $("settings-photo-preview").innerHTML = avatar(data);
     updateAccountLabel();
+    if (state.thread) renderChatHeader();
     renderInbox();
     renderMessages();
+    if (state.thread) renderReply();
+    translateVisibleRows();
     status("settings-result", "Changes saved.");
   } catch (error) {
     if (state.account === account) status("settings-result", error.code === "23505" ? "That username is already taken." : errorMessage(error), true);
@@ -1183,12 +1331,45 @@ function insertEmoji(event) {
 
 function refreshChat() {
   if (!state.account?.profile) return;
+  translateVisibleRows();
   void loadInbox();
   if (state.thread) void loadLatest(state.thread);
 }
 
 function wireEvents() {
   const on = (id, event, action) => $(id).addEventListener(event, action);
+  if (window.speechSynthesis && window.SpeechSynthesisUtterance) {
+    const refreshVoices = () => {
+      localVoices = window.speechSynthesis.getVoices().filter(voice => voice.localService);
+      if (state.thread) renderMessages();
+    };
+    refreshVoices();
+    window.speechSynthesis.addEventListener("voiceschanged", refreshVoices);
+  }
+  readingObserver = new IntersectionObserver(entries => {
+    const thread = state.thread;
+    if (!thread) return;
+    for (const entry of entries) {
+      if (!entry.target.isConnected) continue;
+      const id = entry.target.dataset.msgId;
+      if (entry.isIntersecting) thread.visibleRows.add(id);
+      else thread.visibleRows.delete(id);
+    }
+    translateVisibleRows();
+  }, { root: $("message-list") });
+  on("bilingual-view", "click", () => {
+    const account = state.account;
+    account.bilingual = !account.bilingual;
+    preference(`lc-bilingual:${account.id}`, String(account.bilingual));
+    renderChatHeader();
+    renderMessages();
+  });
+  on("preview-button", "click", previewDraft);
+  on("close-preview", "click", () => {
+    currentDraft().preview = null;
+    renderPreview();
+    $("message-input").focus();
+  });
   on("google-sign-in", "click", signIn);
   on("setup-form", "submit", saveProfile);
   on("setup-sign-out", "click", signOut);
@@ -1258,7 +1439,8 @@ function wireEvents() {
     hideContextMenu();
   });
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) refreshChat();
+    if (document.hidden) stopPronunciation();
+    else refreshChat();
   });
   window.addEventListener("online", refreshChat);
   on("settings-btn", "click", openSettings);
